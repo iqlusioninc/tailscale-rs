@@ -4,7 +4,7 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
-Put changes for the upcoming release here!
+- The iqlusion fork uses iq-sanstun for WireGuard. The Rust SDK keeps its Device API, and the data plane now carries UDP and DERP origins into cookie processing.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 
@@ -55,7 +55,7 @@ Put changes for the upcoming release here!
 - Fixed (Rust API): return an error from `is_authorized` when the user's auth key is rejected by
   the control server. Resolves crashes and panics that would otherwise occur in this case.
   [#440](https://github.com/tailscale/tailscale-rs/pull/440)
-- Fixed (ts_netstack_smoltcp): netstack futures now (configurably) cancel on drop, preventing futures like UDP recv
+- Fixed (ts_netstack_smoltcp): netstack futures can now be configured to cancel on drop, preventing futures like UDP recv
   from silently eating queued datagrams after cancellation. Thanks to @kasper0406 for the report!
   [#466](https://github.com/tailscale/tailscale-rs/pull/466)
 - Fixed (ts_control_serde): Unicode escapes in `ResolverAddr` are now properly handled, which allows deserialization of

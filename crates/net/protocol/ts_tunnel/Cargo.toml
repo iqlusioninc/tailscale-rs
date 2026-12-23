@@ -1,7 +1,7 @@
 [package]
-name = "ts_tunnel"
+name = "iq-ts-tunnel"
 version.workspace = true
-description = "secure packet tunnel over udp"
+description = "WireGuard adapter for iq-tailscale using iq-sanstun"
 categories = ["cryptography", "network-programming", "encoding"]
 keywords = ["tailscale", "wireguard", "tunnel", "udp", "sans-io"]
 
@@ -15,27 +15,12 @@ rust-version.workspace = true
 ts_keys.workspace = true
 ts_packet.workspace = true
 ts_time.workspace = true
-ts_noise.workspace = true
-
-# Unconditionally required dependencies.
-aead.workspace = true
-aws-lc-rs.workspace = true
-blake2.workspace = true
-chacha20poly1305.workspace = true
-itertools.workspace = true
 rand.workspace = true
-tracing.workspace = true
-zerocopy.workspace = true
+sanstun = { package = "iq-sanstun", version = "=0.2.1", default-features = false, features = ["std", "rust-crypto"] }
+zeroize.workspace = true
 
 [dev-dependencies]
-# Dependencies required for examples.
-base64.workspace = true
-bytes.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
-hex = "0.4"
-tokio = { workspace = true, features = ["full", "macros"] }
-ts_cli_util.workspace = true
-proptest.workspace = true
+stock = { package = "ts_tunnel", version = "=0.8.1" }
 
 [lints]
 workspace = true

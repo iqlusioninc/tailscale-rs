@@ -1,4 +1,4 @@
-//! A work-in-progress [Tailscale](https://tailscale.com/blog/how-tailscale-works) library.
+//! Unofficial iqlusion fork of the Rust Tailscale SDK using iq-sanstun.
 //!
 //! `tailscale` allows Rust programs to connect to a tailnet and exchange traffic with peers over
 //! TCP and UDP. It can communicate with other `tailscale`-based peers, `tailscaled` (the Tailscale
@@ -14,14 +14,7 @@
 //! See the [Caveats section](#caveats) for more details.
 //! </div>
 //!
-//! For language bindings, see the following crates:
-//!
-//! - C: [ts_ffi](https://docs.rs/ts_ffi)
-//! - Python: [ts_python](https://docs.rs/ts_python)
-//! - Elixir: [ts_elixir](https://docs.rs/ts_elixir)
-//!
-//! For instructions on how to run tests, lints, etc., see [CONTRIBUTING.md]. For the high-level
-//! architecture and repository layout, see [ARCHITECTURE.md].
+//! This fork contains the Rust SDK only. See the upstream repository for language bindings.
 //!
 //! ## Code Sample
 //!
@@ -72,11 +65,8 @@
 //! - This implementation contains unaudited cryptography and hasn't undergone a comprehensive
 //!   security analysis. Conservatively, assume there could be a critical security hole meaning
 //!   anything you send or receive could be in the clear on the public Internet.
-//! - There are no compatibility guarantees at the moment. This is early-days software - we may
-//!   break dependent code in order to get things right.
-//! - We currently rely on DERP relays for all communication. Direct connections via NAT
-//!   holepunching will be a seamless upgrade in the future, but for now, this puts a cap on data
-//!   throughput.
+//! - There are no compatibility guarantees at the moment. This is early-stage software.
+//! - The data plane supports UDP and DERP origins. Connectivity depends on network topology.
 //!
 //! ## Feature Flags
 //!
@@ -97,7 +87,7 @@
 //! There are other crates too, see [ARCHITECTURE.md]
 //! or the [GitHub repo](https://github.com/tailscale/tailscale-rs).
 //!
-//! - [ts_runtime](https://docs.rs/ts_runtime): for each API-level `Device`, the runtime uses an actor
+//! - [iq-ts-runtime](https://docs.rs/iq-ts-runtime): for each API-level `Device`, the runtime uses an actor
 //!   architecture to manage the lifecycle of the control client, data plane components, netstack, etc.
 //!   A message bus passes updates and communications between these top-level actors.
 //! - [ts_netcheck](https://docs.rs/ts_netcheck): checks network availability and reports latency to
@@ -106,12 +96,9 @@
 //!   network stack that processes Layer 3+ packets to/from the overlay network.
 //! - [ts_control](https://docs.rs/ts_control): control plane client that handles registration,
 //!   authorization/authentication, configuration, and streaming updates.
-//! - [ts_dataplane](https://docs.rs/ts_dataplane): wires all the individual data plane functions together,
+//! - [iq-ts-dataplane](https://docs.rs/iq-ts-dataplane): wires all the individual data plane functions together,
 //!   flowing inbound and outbound packets through the components in the correct order.
-//! - [ts_tunnel](https://docs.rs/ts_tunnel): a partial implementation of the WireGuard specification
-//!   that protects all data plane traffic, and is interoperable with other WireGuard clients, including Tailscale clients.
-//! - [ts_cli_util](https://docs.rs/ts_cli_util): helpers for writing command line tools and initializing
-//!   logging, used in examples.
+//! - [iq-ts-tunnel](https://docs.rs/iq-ts-tunnel) adapts iq-sanstun to the SDK data plane.
 //! - [ts_disco_protocol](https://docs.rs/ts_disco_protocol): incomplete implementation of Tailscale's
 //!   discovery protocol (disco).
 //!

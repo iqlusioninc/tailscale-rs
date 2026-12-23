@@ -1,0 +1,13 @@
+[default.extend-words]
+# The upstream optional terminal interface uses the Ratatui crate.
+Ratatui = "Ratatui"
+
+[files]
+# Leave inactive upstream crates and their fixtures unchanged for merges.
+extend-exclude = [
+    "crates/bindings", "crates/capabilities", "crates/control_plane",
+    "crates/data_structures", "crates/kv_store", "crates/net/overlay",
+    "crates/net/underlay", "crates/net/protocol/ts_noise",
+    "crates/net/protocol/ts_disco_protocol", "crates/net/ts_transport",
+    "crates/utils", "supply-chain", "tools",
+]

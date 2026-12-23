@@ -32,6 +32,25 @@ impl Router {
 
         ret
     }
+
+    /// A cookie challenges the observed sender before peer authentication. Only
+    /// these packets follow the arrival path. Peer traffic uses the routing table.
+    pub(crate) fn route_replies(
+        &self,
+        transport: UnderlayTransportId,
+        sender: &DynEndpoint,
+        to_peers: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+        to_source: Vec<PacketMut>,
+    ) -> Result {
+        let mut routed = self.route(to_peers);
+        if !to_source.is_empty() {
+            routed
+                .entry((transport, sender.clone()))
+                .or_default()
+                .extend(to_source);
+        }
+        routed
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +70,42 @@ mod tests {
         fn ep_clone(&self) -> EndpointStorage {
             ts_transport::smallbox::smallbox![*self]
         }
+    }
+
+    #[test]
+    fn cookie_replies_follow_ingress_even_after_route_change() {
+        let mut router = Router::default();
+        let direct = DynEndpoint::udp("192.0.2.2:41641".parse().unwrap());
+        let relay = DynEndpoint::derp(ts_tunnel::NodePublicKey::random());
+        let peer = PeerId(7);
+        router.table.insert(peer, (2.into(), relay.clone()));
+
+        // A direct packet can arrive while the routing table prefers DERP.
+        let replies = router.route_replies(
+            1.into(),
+            &direct,
+            [(peer, vec![b"data".into()])],
+            vec![b"cookie".into()],
+        );
+        assert_eq!(
+            replies,
+            Result::from([
+                ((1.into(), direct), vec![b"cookie".into()]),
+                ((2.into(), relay.clone()), vec![b"data".into()]),
+            ])
+        );
+
+        // If both paths coincide, neither batch may overwrite the other.
+        let replies = router.route_replies(
+            2.into(),
+            &relay,
+            [(peer, vec![b"data".into()])],
+            vec![b"cookie".into()],
+        );
+        assert_eq!(
+            replies,
+            Result::from([((2.into(), relay), vec![b"data".into(), b"cookie".into()])])
+        );
     }
 
     #[test]

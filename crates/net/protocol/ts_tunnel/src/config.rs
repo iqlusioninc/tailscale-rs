@@ -5,7 +5,7 @@ use ts_keys::NodePublicKey;
 pub struct PeerId(pub u32);
 
 /// A wireguard symmetric pre-shared key.
-pub type Psk = ts_noise::core::Psk;
+pub type Psk = [u8; 32];
 
 /// The cryptographic configuration for a wireguard peer.
 pub struct PeerConfig {
@@ -13,7 +13,7 @@ pub struct PeerConfig {
     pub id: PeerId,
     /// The peer's public key.
     pub key: NodePublicKey,
-    /// The pre-shared key to use for the peer, for post-quantum resistance.
+    /// The pre-shared key to use for the peer, if provisioned. The SDK supplies all zeros.
     pub psk: Psk,
 }
 
@@ -21,5 +21,11 @@ impl PeerConfig {
     /// Return a [`PeerConfig`] with the given configuration.
     pub fn new(id: PeerId, key: NodePublicKey, psk: Psk) -> Self {
         Self { id, key, psk }
+    }
+}
+
+impl Drop for PeerConfig {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.psk);
     }
 }

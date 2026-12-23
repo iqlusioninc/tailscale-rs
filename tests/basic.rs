@@ -11,16 +11,12 @@ use tokio::{
     time::timeout,
 };
 
-const NET_TIMEOUT: Duration = Duration::from_secs(1);
+const NET_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn ipv4_addr() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv4_addr().await.unwrap();
@@ -32,12 +28,8 @@ async fn ipv4_addr() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn ipv6_addr() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv6_addr().await.unwrap();
@@ -49,12 +41,8 @@ async fn ipv6_addr() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn tcp_listen4() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
 
@@ -69,12 +57,8 @@ async fn tcp_listen4() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn tcp_listen6() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
 
@@ -89,12 +73,8 @@ async fn tcp_listen6() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn tcp_connect4() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv4_addr().await.unwrap();
@@ -107,12 +87,8 @@ async fn tcp_connect4() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn tcp_connect6() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv6_addr().await.unwrap();
@@ -147,12 +123,8 @@ async fn test_io_roundtrip(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn udp4() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv4_addr().await.unwrap();
@@ -164,12 +136,8 @@ async fn udp4() {
 
 #[tracing_test::traced_test]
 #[tokio::test]
+#[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]
 async fn udp6() {
-    if !ts_test_util::run_net_tests() {
-        tracing::warn!("net tests disabled");
-        return;
-    }
-
     timeout(NET_TIMEOUT, async move {
         let dev = make_ts_device().await.unwrap();
         let ip = dev.ipv6_addr().await.unwrap();
@@ -197,5 +165,9 @@ async fn test_udp_unidir(tx: &UdpSocket, rx: &UdpSocket) {
 }
 
 async fn make_ts_device() -> Result<Device, Error> {
-    Device::new(&Config::default(), Some(ts_test_util::auth_key().unwrap())).await
+    Device::new(
+        &Config::default(),
+        Some(std::env::var("TS_RS_TEST_AUTHKEY").expect("test tailnet key")),
+    )
+    .await
 }

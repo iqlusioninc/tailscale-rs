@@ -12,12 +12,15 @@ use ts_bart::RoutingTable;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::PeerId;
-use ts_tunnel::{Endpoint, NodeKeyPair};
+use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
+use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
+#[cfg(feature = "async_tokio")]
 pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
+#[cfg(test)]
+mod tests;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
@@ -84,17 +87,6 @@ impl DataPlane {
         }
     }
 
-    /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
-    fn pad_packets(packets: &mut Vec<PacketMut>) {
-        const PAD_ALIGN: usize = 16;
-        for p in packets {
-            let m = p.len() % PAD_ALIGN;
-            if m != 0 {
-                p.grow_back(PAD_ALIGN - m);
-            }
-        }
-    }
-
     /// Remove padding from `packets`.
     ///
     /// Packets which do not superficially match the structure of an IPv4 or IPv6 packet are
@@ -122,9 +114,8 @@ impl DataPlane {
 
         let to_wireguard = to_wireguard
             .into_iter()
-            .map(|(id, mut packets)| {
+            .map(|(id, packets)| {
                 self.active_peers.insert(id, now);
-                Self::pad_packets(&mut packets);
                 (ts_tunnel::PeerId(id.0), packets)
             })
             .collect::<Vec<_>>();
@@ -142,9 +133,14 @@ impl DataPlane {
         OutboundResult { to_peers, loopback }
     }
 
-    /// Processes packets received from elsewhere.
+    /// Processes one batch from a single underlay transport and sender.
+    ///
+    /// Keep the arrival path even when the preferred route to a peer has changed.
+    /// WireGuard cookie replies must return to the sender of the triggering packet.
     pub fn process_inbound(
         &mut self,
+        transport: UnderlayTransportId,
+        sender: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
         let (wireguard, disco, stun) = packets.into_iter().fold(
@@ -166,8 +162,23 @@ impl DataPlane {
             },
         );
 
-        let ts_tunnel::RecvResult { to_local, to_peers } =
-            self.wireguard.recv(Instant::now(), wireguard);
+        // A direct datagram has a source address and port. A relay supplies the
+        // originating node key instead. An unknown transport cannot identify a
+        // WireGuard source, but its STUN and disco packets still go to their handlers.
+        let source = sender
+            .as_udp()
+            .map(Source::Udp)
+            .or_else(|| sender.as_derp().map(Source::Derp));
+        let ts_tunnel::RecvResult {
+            to_local,
+            to_peers,
+            to_source,
+        } = match source {
+            Some(source) if !wireguard.is_empty() => {
+                self.wireguard.recv(Instant::now(), source, wireguard)
+            }
+            _ => Default::default(),
+        };
 
         let to_local = to_local
             .into_iter()
@@ -271,7 +282,9 @@ impl DataPlane {
             });
 
         let to_local = self.or_in.route(to_local.flatten());
-        let to_peers = self.ur_out.route(to_peers);
+        let to_peers = self
+            .ur_out
+            .route_replies(transport, sender, to_peers, to_source);
 
         self.ensure_events(now);
 

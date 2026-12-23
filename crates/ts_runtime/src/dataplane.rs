@@ -321,18 +321,26 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             let wg = &mut dp.wireguard;
             let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
 
-            for &upsert in &msg.upserts {
-                peers.with(&upsert, |node| {
-                    wg.upsert_peer(ts_tunnel::PeerConfig::new(
-                        ts_tunnel::PeerId(upsert.0),
-                        node.node_key,
-                        [0u8; 32],
-                    ));
-                });
-            }
-
+            // Retire old identities first, including a key reassigned in
+            // this update. Unchanged node keys keep their live sessions.
             for delete in &msg.deletions {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+            let mut updates = Vec::with_capacity(msg.upserts.len());
+            for &upsert in &msg.upserts {
+                let id = ts_tunnel::PeerId(upsert.0);
+                let key = peers.with(&upsert, |node| node.node_key);
+                if wg.peer_key(id) != key {
+                    wg.remove_peer(id);
+                }
+                if let Some(key) = key {
+                    updates.push(ts_tunnel::PeerConfig::new(id, key, [0; 32]));
+                }
+            }
+            for config in updates {
+                if !wg.upsert_peer(config) {
+                    tracing::warn!("could not install WireGuard peer");
+                }
             }
         }
 

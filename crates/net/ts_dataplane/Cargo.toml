@@ -1,5 +1,5 @@
 [package]
-name = "ts_dataplane"
+name = "iq-ts-dataplane"
 version.workspace = true
 description = "tailscale packet processing data plane"
 categories = ["network-programming"]

@@ -1,5 +1,5 @@
 [package]
-name = "ts_runtime"
+name = "iq-ts-runtime"
 version.workspace = true
 description = "tailscale runtime"
 categories = ["network-programming"]

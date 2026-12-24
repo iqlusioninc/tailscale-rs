@@ -11,7 +11,7 @@ use kameo::{
 };
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
-    client::{HttpConn, handle_ping, map_stream, send_map_request},
+    client::{HttpConn, handle_ping, send_map_request},
 };
 
 use crate::{
@@ -21,6 +21,8 @@ use crate::{
     env::Env,
     kv,
 };
+
+mod expiry;
 
 /// Actor responsible for maintaining the connection to control.
 ///
@@ -411,7 +413,7 @@ impl Message<RegisterResult> for ControlRunner {
             .await
             .unwrap();
 
-        let stream = map_stream(reader).map(Arc::new);
+        let stream = expiry::map_stream(reader).map(Arc::new);
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
     }
@@ -574,3 +576,6 @@ impl DialerActor {
         self.dialer.update_dial_plan(&dial_plan)
     }
 }
+
+#[cfg(test)]
+mod review;

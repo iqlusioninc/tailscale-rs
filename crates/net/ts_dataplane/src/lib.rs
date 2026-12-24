@@ -3,12 +3,11 @@
 extern crate ts_disco_protocol as disco;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use ts_bart::RoutingTable;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
@@ -17,12 +16,17 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 #[cfg(feature = "async_tokio")]
 pub mod async_tokio;
+#[cfg(feature = "async_tokio")]
+mod generation;
+mod network_map;
 pub mod overlay_router;
 mod packet_ident;
+mod permit;
 #[cfg(test)]
 mod tests;
 pub mod underlay_router;
 
+pub use network_map::NetworkMap;
 pub use packet_ident::{PacketIdent, PacketType};
 
 /// Duration without traffic after which to remove a peer from the active map.
@@ -39,21 +43,17 @@ pub enum Subsystem {
 
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
-    /// Wireguard encryption/decryption.
-    pub wireguard: Endpoint,
+    wireguard: Endpoint,
+    map: NetworkMap,
+    // A batch holds this allocation alive until the last authority check.
+    // Reusing a peer number or restoring a route cannot recreate it.
+    #[cfg(feature = "async_tokio")]
+    outbound_generation: generation::Generation,
+    clock: network_map::Clock,
+    expiries: BTreeSet<(u64, PeerId)>,
 
-    /// Outbound overlay router.
-    pub or_out: overlay_router::outbound::Router,
     /// Outbound underlay router.
     pub ur_out: underlay_router::outbound::Router,
-
-    /// Inbound source filter.
-    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
-    /// Inbound overlay router.
-    pub or_in: overlay_router::inbound::Router,
-
-    /// The packet filter.
-    pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
     /// Per-peer timestamps of last outgoing data packets.
     ///
@@ -75,12 +75,13 @@ impl DataPlane {
     pub fn new(my_key: NodeKeyPair) -> Self {
         DataPlane {
             wireguard: Endpoint::new(my_key),
-            or_out: Default::default(),
+            #[cfg(feature = "async_tokio")]
+            outbound_generation: Default::default(),
+            map: NetworkMap::new([], 0.into(), None, Arc::new(ts_packetfilter::DropAllFilter)),
+            clock: network_map::Clock::new(),
+            expiries: Default::default(),
             ur_out: Default::default(),
-            src_filter_in: Default::default(),
-            or_in: Default::default(),
             events: Default::default(),
-            packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -108,15 +109,21 @@ impl DataPlane {
         let overlay_router::outbound::Result {
             to_wireguard,
             loopback,
-        } = self.or_out.route(packets);
+        } = self
+            .map
+            .routes
+            .route(packets.into_iter().filter(|pkt| self.map.owns_source(pkt)));
 
+        self.expire(self.clock.now());
         let now = Instant::now();
 
         let to_wireguard = to_wireguard
             .into_iter()
-            .map(|(id, packets)| {
+            .filter_map(|(id, packets)| {
+                let tunnel = ts_tunnel::PeerId(id.0);
+                self.wireguard.peer_key(tunnel)?;
                 self.active_peers.insert(id, now);
-                (ts_tunnel::PeerId(id.0), packets)
+                Some((tunnel, packets))
             })
             .collect::<Vec<_>>();
 
@@ -175,7 +182,11 @@ impl DataPlane {
             to_source,
         } = match source {
             Some(source) if !wireguard.is_empty() => {
-                self.wireguard.recv(Instant::now(), source, wireguard)
+                self.expire(self.clock.now());
+                self.wireguard
+                    .recv_with_policy(Instant::now(), source, wireguard, |id, pkt| {
+                        self.map.release(PeerId(id.0), pkt, self.clock.now())
+                    })
             }
             _ => Default::default(),
         };
@@ -205,12 +216,7 @@ impl DataPlane {
                         tracing::trace!("does not look like ip packet");
                         return false;
                     };
-                    let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
-                        *allowed_peer == PeerId(peer_id.0)
-                    } else {
-                        tracing::trace!(remote_ip = %src, "unknown peer address");
-                        false
-                    };
+                    let verdict = self.map.permits(PeerId(peer_id.0), src, self.clock.now());
                     tracing::trace!(?src, verdict);
                     verdict
                 });
@@ -227,30 +233,43 @@ impl DataPlane {
                         return false;
                     };
 
+                    // The stack can reassemble a different transport packet
+                    // after this check. Until reassembly is authenticated and
+                    // precedes policy, reject fragments at the IP boundary.
                     let (proto, src, dst) = match pkt.net {
-                        Some(etherparse::NetSlice::Ipv4(ipv4)) => (
-                            IpProto::new(ipv4.payload().ip_number.0 as _),
-                            ipv4.header().source_addr().into(),
-                            ipv4.header().destination_addr().into(),
+                        Some(etherparse::NetSlice::Ipv4(ip)) if !ip.is_payload_fragmented() => (
+                            IpProto::new(ip.payload().ip_number.0 as _),
+                            ip.header().source_addr().into(),
+                            ip.header().destination_addr().into(),
                         ),
-                        Some(etherparse::NetSlice::Ipv6(ipv6)) => (
-                            IpProto::new(ipv6.payload().ip_number.0 as _),
-                            ipv6.header().source_addr().into(),
-                            ipv6.header().destination_addr().into(),
-                        ),
-                        _ => {
-                            unreachable!("unexpected packet kind");
+                        Some(etherparse::NetSlice::Ipv6(ip)) => {
+                            // Reject the header itself, even behind other
+                            // extensions or with an apparently zero offset.
+                            if ip.extensions().clone().into_iter().any(|ext| {
+                                matches!(ext, etherparse::Ipv6ExtensionSlice::Fragment(_))
+                            }) {
+                                return false;
+                            }
+                            (
+                                IpProto::new(ip.payload().ip_number.0 as _),
+                                ip.header().source_addr().into(),
+                                ip.header().destination_addr().into(),
+                            )
                         }
+                        _ => return false,
                     };
 
-                    let (_src_port, dst_port) = match pkt.transport {
-                        Some(etherparse::TransportSlice::Udp(udp)) => {
-                            (udp.source_port(), udp.destination_port())
+                    // Zero is a matchable port. Never use it to represent
+                    // a missing port on a protocol that requires one.
+                    let dst_port = match (proto, pkt.transport) {
+                        (IpProto::UDP, Some(etherparse::TransportSlice::Udp(udp))) => {
+                            udp.destination_port()
                         }
-                        Some(etherparse::TransportSlice::Tcp(tcp)) => {
-                            (tcp.source_port(), tcp.destination_port())
+                        (IpProto::TCP, Some(etherparse::TransportSlice::Tcp(tcp))) => {
+                            tcp.destination_port()
                         }
-                        _ => (0, 0),
+                        (IpProto::TCP | IpProto::UDP, _) => return false,
+                        _ => 0,
                     };
 
                     let info = ts_packetfilter::PacketInfo {
@@ -262,7 +281,7 @@ impl DataPlane {
 
                     // TODO(npry): wire in nodecaps
                     let caps = [];
-                    let verdict = self.packet_filter.can_access(&info, caps);
+                    let verdict = self.map.filter.can_access(&info, caps);
 
                     tracing::trace!(?info, ?caps, verdict);
 
@@ -281,7 +300,7 @@ impl DataPlane {
                 self.active_peers.insert(*id, now);
             });
 
-        let to_local = self.or_in.route(to_local.flatten());
+        let to_local = self.map.local.route(to_local.flatten());
         let to_peers = self
             .ur_out
             .route_replies(transport, sender, to_peers, to_source);
@@ -303,7 +322,11 @@ impl DataPlane {
     /// calling `next_event` as needed to get a correct result, rather than store the returned
     /// value.
     pub fn next_event(&self) -> Option<Instant> {
-        self.events.next_dispatch()
+        self.events
+            .next_dispatch()
+            .into_iter()
+            .chain(self.next_expiry())
+            .min()
     }
 
     /// Process all queued events that are due for processing.
@@ -311,6 +334,7 @@ impl DataPlane {
     /// Must be called at least as often as dictated by [`DataPlane::next_event`] for the
     /// data plane to function correctly. It is harmless to call it more frequently.
     pub fn process_events(&mut self) -> underlay_router::outbound::Result {
+        self.expire(self.clock.now());
         let mut to_peers = HashMap::new();
         let now = Instant::now();
         let mut should_gc = false;

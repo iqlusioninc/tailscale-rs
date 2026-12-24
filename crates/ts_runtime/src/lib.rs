@@ -24,13 +24,11 @@ mod kv;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
-mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
 mod registry;
 mod retained_bus;
 mod route_updater;
-mod src_filter;
 mod stunner;
 mod task;
 
@@ -79,7 +77,7 @@ impl kameo::Actor for Runtime {
 
         DataplaneActor::supervise(&slf, env.clone()).spawn().await;
 
-        let (netstack_id, netstack_up, netstack_down) = env
+        let (netstack_id, netstack_up, netstack_down, dataplane) = env
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
             .await?;
 
@@ -90,13 +88,7 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
-            .spawn()
-            .await;
-        packetfilter::PacketfilterUpdater::supervise(&slf, env.clone())
-            .spawn()
-            .await;
-        src_filter::SourceFilterUpdater::supervise(&slf, env.clone())
+        route_updater::RouteUpdater::supervise(&slf, env.clone())
             .spawn()
             .await;
         stunner::Stunner::supervise(&slf, env.clone()).spawn().await;
@@ -110,7 +102,9 @@ impl kameo::Actor for Runtime {
                 .await;
         }
 
-        PeerTracker::supervise(&slf, env.clone()).spawn().await;
+        PeerTracker::supervise(&slf, (env.clone(), dataplane, netstack_id))
+            .spawn()
+            .await;
 
         NetstackActor::supervise(
             &slf,

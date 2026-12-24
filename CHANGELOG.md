@@ -4,7 +4,16 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
+- Reject inbound inner IP fragments before packet filtering and require a parsed destination port for TCP and UDP.
+- Apply ordered peer patches after full records. Keep explicit expiry across changes to the deadline until control supplies a fresh node record.
+- Reserve local and tailnet addresses against covering routes. Ignore unselected exit routes and deny ambiguous owners of the same prefix.
+- Replace the unbounded outgoing pipe and overlay queue with one bounded queue. The low-level overlay sender is now `OverlayTx`. Reject stale batches after a change in outbound authority.
+- Compare the queue generation across two publications with a second Shikaku rule.
 - The iqlusion fork uses iq-sanstun for WireGuard. The Rust SDK keeps its Device API, and the data plane now carries UDP and DERP origins into cookie processing.
+- Publish peer keys, accepted routes, local addresses, and tailnet filters in one update. Low-level users of `iq-ts-dataplane` now install a `NetworkMap` instead of editing the data plane's fields independently.
+- Honor local and remote key expiry, including explicit expiry from control. Discard pending packets on loss of ownership or a change of lease, and recheck them before encryption.
+- Update established routes when the preferred path changes between direct UDP and DERP.
+- Check the Rust ownership and deadline predicate against a Shikaku policy in tests. The SDK's runtime dependencies exclude Shikaku.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

@@ -18,13 +18,22 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      - name: Check reviewed packet policy and bytecode
+        working-directory: crates/net/ts_dataplane/tests/shikaku
+        run: |
+          sha256sum --check <<'EOF'
+          df2e5cf5566ede8470acc405b68664b779c347d8e33f1c22eb56650d93c0f66b  continuity.shk
+          3d8502e5bc44ea550112c09fba00fb1c9aa9962bbe151b6eeeff209a68bcbcb3  continuity.shkc
+          b1e1621409259743f5302f7168492075c020297feec5a65cbcfcf385c5f9f959  packet.shk
+          1c828043456dd718a580def26b9109de350c248add22cc2b9865a4eda280df5b  packet.shkc
+          EOF
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Verify the normal dependency graph
         run: |
           cargo tree -p iq-tailscale --edges normal --locked --prefix none > "$RUNNER_TEMP/sdk"
           grep -E '^iq-sanstun v' "$RUNNER_TEMP/sdk"
-          if grep -E '^(ts_tunnel|ts_dataplane|ts_runtime|tailscale) v' "$RUNNER_TEMP/sdk"; then
+          if grep -E '^(ts_tunnel|ts_dataplane|ts_runtime|tailscale|shikaku) v' "$RUNNER_TEMP/sdk"; then
             exit 1
           fi
       - run: cargo package --workspace --locked

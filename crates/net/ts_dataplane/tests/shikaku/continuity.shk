@@ -1,0 +1,30 @@
+// Each word names an equality class. Equal peer sets include the same
+// keys and deadlines. Equal routes include both local and remote grants.
+struct Grants {
+    local: u64,
+    peers: u64,
+    routes: u64,
+}
+
+predicate unchanged(before: Grants, after: Grants) {
+    require before.local == after.local;
+    require before.peers == after.peers;
+    require before.routes == after.routes;
+}
+
+predicate continuous(queued: Grants, middle: Grants, dispatch: Grants) {
+    require unchanged(queued, middle);
+    require unchanged(middle, dispatch);
+}
+
+entry continuous {
+    queued.local = word:0;
+    queued.peers = word:1;
+    queued.routes = word:2;
+    middle.local = word:3;
+    middle.peers = word:4;
+    middle.routes = word:5;
+    dispatch.local = word:6;
+    dispatch.peers = word:7;
+    dispatch.routes = word:8;
+}

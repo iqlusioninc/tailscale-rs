@@ -60,7 +60,8 @@ pub struct PathDiscoverer {
     env: Env,
 }
 
-pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
+type DirectPath = (UnderlayTransportId, DynEndpoint);
+pub type BestPathMap = HashMap<PeerId, DirectPath>;
 
 #[derive(Clone)]
 pub struct BestPaths(pub Arc<BestPathMap>);
@@ -68,7 +69,7 @@ pub struct BestPaths(pub Arc<BestPathMap>);
 #[derive(Clone)]
 struct PeerBestPath {
     peer: PeerId,
-    ep: Option<(UnderlayTransportId, DynEndpoint)>,
+    ep: Option<DirectPath>,
 }
 
 impl kameo::Actor for PathDiscoverer {
@@ -180,6 +181,30 @@ enum ProbeState {
     },
 }
 
+/// Finish one round and report whether the route updater needs a new path.
+/// An unanswered round withdraws the direct path so the peer can use DERP.
+fn update_best_path(
+    selected: &mut Option<DirectPath>,
+    probes: &mut HashMap<DynEndpoint, ProbeState>,
+) -> bool {
+    // Prefer the current path on equal round-trip times. Hash table iteration
+    // order should never cause a working route to flap between tied endpoints.
+    let best = probes
+        .drain()
+        .filter_map(|(ep, state)| match state {
+            ProbeState::Success { latency, transport } => Some((latency, (transport, ep))),
+            ProbeState::InFlight { .. } => None,
+        })
+        .min_by_key(|(latency, path)| (*latency, Some(path) != selected.as_ref()))
+        .map(|(_, path)| path);
+
+    // The path includes both the transport and the endpoint. A new latency
+    // measurement alone doesn't change the route.
+    let changed = *selected != best;
+    *selected = best;
+    changed
+}
+
 /// Single-peer path discovery agent.
 struct PeerPd {
     peer_id: PeerId,
@@ -209,9 +234,8 @@ struct PeerPd {
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
     tx_lookup: HashMap<TxId, DynEndpoint>,
-    /// Map holding the previous probe latencies for each endpoint (i.e. from the last probe
-    /// generation). This is used to decide a latency while the next probe is in-flight.
-    previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+    /// Direct path published after the last completed round, if any.
+    selected: Option<DirectPath>,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
@@ -248,6 +272,18 @@ impl PeerPd {
     }
 
     async fn start_probes(&mut self) {
+        // Close the previous round even if we cannot start another one.
+        self.tx_lookup.clear();
+        if update_best_path(&mut self.selected, &mut self.current_probes) {
+            self.env
+                .publish_noretain(PeerBestPath {
+                    peer: self.peer_id,
+                    ep: self.selected.clone(),
+                })
+                .await
+                .unwrap();
+        }
+
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
             return;
@@ -264,37 +300,6 @@ impl PeerPd {
         }
 
         self.started_probing = true;
-
-        self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
-
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
-
-        for (ep, state) in self.current_probes.drain() {
-            let ProbeState::Success { latency, transport } = state else {
-                tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                continue;
-            };
-
-            tracing::trace!(?ep, ?latency, "valid latency");
-            self.previous_probe_latencies
-                .insert((transport, ep), latency);
-        }
-
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
-            let best = self
-                .previous_probe_latencies
-                .iter()
-                .min_by_key(|&(_, dur)| dur);
-
-            self.env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
-                })
-                .await
-                .unwrap();
-        }
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
@@ -441,7 +446,7 @@ impl kameo::Actor for PeerPd {
             env,
             peer_id,
             started_probing: false,
-            previous_probe_latencies: Default::default(),
+            selected: None,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -590,5 +595,63 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             latency: elapsed,
             transport: msg.transport,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn success(ms: u64) -> ProbeState {
+        ProbeState::Success {
+            latency: Duration::from_millis(ms),
+            transport: UnderlayTransportId(1),
+        }
+    }
+
+    #[test]
+    fn direct_path_falls_back_to_derp_then_recovers() {
+        let ep = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let direct = Some((UnderlayTransportId(1), ep.clone()));
+        let mut selected = None;
+        let mut probes = HashMap::from([(ep.clone(), success(5))]);
+        assert!(update_best_path(&mut selected, &mut probes));
+        assert_eq!(selected, direct);
+
+        // A timeout must publish one withdrawal, even when later rounds
+        // also receive no answers.
+        probes.insert(
+            ep.clone(),
+            ProbeState::InFlight {
+                transaction: [0; 12],
+                sent: Instant::now(),
+            },
+        );
+        assert!(update_best_path(&mut selected, &mut probes));
+        assert_eq!(selected, None);
+        assert!(probes.is_empty());
+        assert!(!update_best_path(&mut selected, &mut probes));
+
+        probes.insert(ep, success(9));
+        assert!(update_best_path(&mut selected, &mut probes));
+        assert_eq!(selected, direct);
+    }
+
+    #[test]
+    fn direct_path_changes_only_when_the_winner_changes() {
+        let a = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let b = DynEndpoint::udp("192.0.2.2:41641".parse().unwrap());
+        let mut selected = None;
+        let mut round = |a_ms, b_ms| {
+            let mut probes =
+                HashMap::from([(a.clone(), success(a_ms)), (b.clone(), success(b_ms))]);
+            let changed = update_best_path(&mut selected, &mut probes);
+            (changed, selected.clone().unwrap().1)
+        };
+        assert_eq!(round(1, 5), (true, a.clone()));
+        assert_eq!(round(2, 4), (false, a.clone()));
+        assert_eq!(round(3, 3), (false, a.clone()));
+        assert_eq!(round(4, 2), (true, b.clone()));
+        assert_eq!(round(5, 5), (false, b.clone()));
     }
 }

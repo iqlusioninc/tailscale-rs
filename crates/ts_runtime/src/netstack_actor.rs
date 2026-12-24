@@ -9,11 +9,14 @@ use netstack::{
     netcore::{Channel, NetstackControl},
 };
 use tokio::sync::Mutex;
-use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_packet::PacketMut;
+use ts_dataplane::async_tokio::{OverlayTx, Rx, ToOverlay};
 use ts_transport::OverlayTransportId;
 
 use crate::{Error, env::Env, task::Task};
+
+mod device;
+#[cfg(test)]
+mod roundtrip;
 
 pub struct NetstackActor {
     channel: Channel,
@@ -24,7 +27,7 @@ impl kameo::Actor for NetstackActor {
         Env,
         netstack::netcore::Config,
         OverlayTransportId,
-        Tx<FromOverlay>,
+        OverlayTx,
         Arc<Mutex<Rx<ToOverlay>>>,
     );
     type Error = Error;
@@ -35,45 +38,22 @@ impl kameo::Actor for NetstackActor {
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
-        let (
-            mut netstack,
-            netstack::WakingPipe {
-                rx: mut netstack_down_rx,
-                tx: netstack_down_tx,
-            },
-        ) = netstack::piped(config);
+        // The supervised task owns the receiver until cancellation. Its
+        // replacement can then take over the same channel on restart.
+        let dev = device::OverlayDevice::new(
+            id,
+            config.mtu,
+            netstack_up.clone(),
+            netstack_down.lock_owned().await,
+        );
+        let mut netstack = netstack::Netstack::new(dev, config);
         let channel = netstack.command_channel();
 
         Task::spawn_link(&slf, async move {
-            netstack.run_tokio().await;
-        })
-        .await;
-
-        Task::spawn_link(&slf, async move {
-            while let Some(buf) = netstack_down_rx.recv_async().await {
-                if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
-                    break;
-                }
+            tokio::select! {
+                () = netstack.run_tokio() => {},
+                () = netstack_up.closed() => tracing::warn!("overlay shut down"),
             }
-
-            tracing::warn!("netstack downlink shut down!");
-        })
-        .await;
-
-        Task::spawn_link(&slf, async move {
-            // NetstackActor is supervised, so the same netstack down channel may be handed to
-            // another actor instance if this one panics. We hold this mutex open indefinitely,
-            // relying on the Drop of this future to clean it up when the owning joinset drops.
-            let mut netstack_down = netstack_down.lock().await;
-
-            while let Some(bufs) = netstack_down.recv().await {
-                for buf in bufs {
-                    let buf: PacketMut = buf;
-                    netstack_down_tx.send_async(buf.as_ref()).await;
-                }
-            }
-
-            tracing::warn!("netstack uplink shut down!");
         })
         .await;
 

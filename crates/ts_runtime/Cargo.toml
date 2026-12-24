@@ -18,6 +18,7 @@ ignored = ["tokio-test"]
 ts_bart.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_control.workspace = true
+ts_control_serde.workspace = true
 ts_dataplane.workspace = true
 ts_disco_protocol.workspace = true
 ts_keys.workspace = true
@@ -31,17 +32,19 @@ ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
 ts_transport.workspace = true
 ts_derp.workspace = true
-ts_tunnel.workspace = true
 ts_util.workspace = true
 
 # Unconditionally required dependencies.
 futures.workspace = true
 futures-util.workspace = true
 ipnet.workspace = true
+jiff = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 kameo.workspace = true
 kameo_actors = "0.6"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tokio-stream = { workspace = true, features = ["time", "sync"] }
 tracing.workspace = true

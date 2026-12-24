@@ -30,7 +30,7 @@ use tokio_util::task::AbortOnDropHandle;
 /// Spawning a task that shares lifecycle with a parent:
 ///
 /// ```
-/// # use ts_runtime::Task;
+/// # use iq_ts_runtime::Task;
 /// # use core::time::Duration;
 /// # use futures::FutureExt;
 /// # use kameo::prelude::{Actor, Spawn, ActorRef};

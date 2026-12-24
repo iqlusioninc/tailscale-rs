@@ -197,6 +197,14 @@ impl Endpoint {
         self.by_key.get(&key).copied()
     }
 
+    /// Reconcile a pending handshake with a change in the caller's policy.
+    /// Reissuing a withdrawn route later cannot recover discarded plaintext.
+    pub fn retain_queued(&mut self, id: PeerId, keep: impl FnMut(&PacketMut) -> bool) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.queue.retain(keep);
+        }
+    }
+
     /// Send a batch per peer, retaining at most 32 packets per handshake.
     pub fn send(
         &mut self,
@@ -223,6 +231,18 @@ impl Endpoint {
         now: Instant,
         source: Source,
         packets: impl IntoIterator<Item = PacketMut>,
+    ) -> RecvResult {
+        self.recv_with_policy(now, source, packets, |_, _| true)
+    }
+
+    /// Process a batch and ask the overlay owner to approve each pending
+    /// packet immediately before releasing it to its original peer.
+    pub fn recv_with_policy(
+        &mut self,
+        now: Instant,
+        source: Source,
+        packets: impl IntoIterator<Item = PacketMut>,
+        release: impl Fn(PeerId, &PacketMut) -> bool,
     ) -> RecvResult {
         let now = self.clock.advance(now);
         let mut out = RecvResult::default();
@@ -274,7 +294,7 @@ impl Endpoint {
             }
 
             let peer = self.peers.get_mut(&id).expect("prepared peer");
-            if peer.receive(now, msg, packet, &mut out).is_ok() {
+            if peer.receive(now, msg, packet, &mut out, &release).is_ok() {
                 peer.drain_events(&mut out.to_peers);
                 peer.schedule(&mut self.deadlines);
             }
@@ -396,6 +416,7 @@ impl Peer {
         msg: ReceivedMessage,
         packet: PacketMut,
         out: &mut RecvResult,
+        release: &impl Fn(PeerId, &PacketMut) -> bool,
     ) -> Result<(), sanstun::Error> {
         let id = self.config.id;
         match msg {
@@ -429,6 +450,7 @@ impl Peer {
         // In either role release the queue once, in original order, when
         // confirmation has established the sending session.
         if !self.queue.is_empty() {
+            self.queue.retain(|packet| release(id, packet));
             let batch = self.queue.drain();
             self.send(now, batch, &mut out.to_peers);
         }

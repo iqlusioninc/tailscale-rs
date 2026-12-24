@@ -41,7 +41,7 @@ language bindings and upstream release tools are outside the supported build.
 | --- | --- |
 | iq-ts-tunnel | Adapt packet batches, bounded queues, and timer deadlines to iq-sanstun. |
 | iq-ts-dataplane | Preserve the underlay sender, route cookie replies, and check source ownership and tailnet policy before local delivery. |
-| iq-ts-runtime | Reconcile peer updates and discard obsolete sessions before reassigning node keys. |
+| iq-ts-runtime | Merge control updates into one network map and track direct UDP and DERP paths separately. |
 | iq-tailscale | Expose the Rust SDK using the forked runtime. |
 
 A direct packet carries the observed UDP address and port. DERP identifies the
@@ -51,10 +51,57 @@ from accepted UDP sources. A label never goes on the network. The data plane
 sends a cookie challenge back through the actual transport and endpoint that
 supplied the packet. Authenticated replies use ordinary peer routing.
 
-Each active peer has at most one timer in an ordered set. The SDK sleeps until
-the first deadline or the next I/O event. An unanswered handshake buffers at
-most 32 outgoing packets per peer. Replacing a key or removing a peer drops
-those packets, its sessions, and the pending timer.
+## Packet ownership and expiry
+
+The runtime installs the local addresses, peer keys, accepted prefixes,
+deadlines, and packet filter together. A single longest-prefix lookup selects
+the outbound peer and checks who owns a decrypted source. The tailnet filter
+still decides which incoming traffic reaches local sockets. A path change
+only changes how to reach the peer.
+
+Inbound filtering requires a complete TCP or UDP header. The SDK drops
+fragmented inner IPv4 packets and inner IPv6 packets carrying a Fragment
+header, including atomic fragments. Otherwise a stack could reassemble a
+datagram for a port the filter never authorized. Keep inner datagrams within
+the overlay MTU. This restriction leaves outer transport handling unchanged.
+
+Node addresses and routed subnets carry different authority. Within
+[Tailscale's address ranges](https://tailscale.com/docs/reference/reserved-ip-addresses),
+the runtime accepts only an exact host route for an address assigned to
+that node. A broader subnet cannot claim an unassigned address. The local
+node's own host routes and ambiguous prefixes shared by different peers
+are excluded from remote routing. The SDK has no exit node selector, so
+it ignores both IPv4 and IPv6 default routes.
+
+The smoltcp device reserves space in a bounded Tokio queue before writing
+an outgoing packet. The SDK uses one packet per batch and 256 batch slots.
+The packet takes the current outbound generation when its construction
+starts. Changing any peer key, deadline, or route invalidates queued batches
+even if the original map returns. This deliberately drops unrelated pending
+batches on an authority change. A path change or a filter-only update
+preserves the generation. Low-level users receive an `OverlayTx` and can
+wait for space with `reserve` or handle a full queue from `send`.
+
+This generation check begins when the IP packet is built. A successful
+UDP socket send can leave bytes in the socket buffer while the device waits
+for capacity. If an address changes hands before packet construction, those
+bytes can reach its new owner. Applications that require peer identity across
+address changes should authenticate the application session independently.
+
+The SDK sleeps until the next I/O event, WireGuard timer, or local or remote
+key deadline. Expiry retires sessions even when control is disconnected.
+An unanswered handshake buffers at most 32 outgoing packets per peer.
+Replacing a key, removing a peer, or changing either deadline discards the
+backlog. Withdrawing an address drops affected packets even if the address
+returns before the handshake completes. The SDK checks queued packets again
+just before encryption.
+
+The upstream `ts_control` 0.8.1 client omits the separate `Expired` flag
+and can lose sparse changes for the same node. The runtime reads the flags
+and ordered `PeersChangedPatch` records alongside the upstream decoder.
+It applies patches after the full nodes in each frame. A future `KeyExpiry`
+alone cannot undo explicit expiry. A fresh node record can clear the flag.
+Remove this adapter once the upstream client preserves both kinds of state.
 
 ## Validation
 
@@ -62,16 +109,25 @@ Run on Rust stable. The four packages declare Rust 1.92 as their minimum.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 cargo tree -p iq-tailscale --edges normal --locked
 cargo package --workspace --locked
+typos
 ```
 
 Only the interoperability tests depend on the original `ts_tunnel`. They
 exchange actual WireGuard messages with that independent implementation in
 both directions. They simulate the underlay. The upstream control protocol
 still depends on `ts_noise`.
+
+The [Shikaku checks](crates/net/ts_dataplane/tests/shikaku/README.md)
+compare the Rust ownership and deadline predicate and the queue generation
+across two updates with compiled rules.
+The linked instructions reproduce the Kani proof and rebuild the bytecode.
+Shikaku is a test dependency. The proofs assume correct input facts and
+sequential map updates. Separate tests exercise control decoding, route
+selection, queue backpressure, and dispatch through real tunnel endpoints.
 
 The ignored SDK tests require a disposable test tailnet, appropriate policy,
 and a test key in `TS_RS_TEST_AUTHKEY`. Run them explicitly with

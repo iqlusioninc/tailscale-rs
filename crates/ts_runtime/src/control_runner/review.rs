@@ -1,4 +1,4 @@
-//! Policy probes. All control frames go through one stream, then the
+//! Policy probes. Framed control streams feed the
 //! production peer tracker, packet filter and two real WireGuard endpoints.
 //! No credentials or network I/O. Red tests specify the desired denials.
 
@@ -12,12 +12,13 @@ use ts_transport::{DynEndpoint, PeerId};
 
 use crate::{Env, PeerTracker, Spawn};
 
-fn packet(src: u8) -> PacketMut {
-    // IPv4 UDP to 100.64.0.2:2022 with a one-byte payload.
+fn packet(src: u8, port: u16) -> PacketMut {
+    // IPv4 UDP to 100.64.0.2 with a one-byte payload.
     let mut b = vec![
-        0x45, 0, 0, 29, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, src, 100, 64, 0, 2, 0x30, 0x39, 7,
-        230, 0, 9, 0, 0, 65,
+        0x45, 0, 0, 29, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, src, 100, 64, 0, 2, 0x30, 0x39, 0, 0,
+        0, 9, 0, 0, 65,
     ];
+    b[22..24].copy_from_slice(&port.to_be_bytes());
     let mut sum = b[..20]
         .as_chunks::<2>()
         .0
@@ -39,6 +40,12 @@ enum Change {
     FullAndExpire,
     ExplicitThenFuture,
     FreshRecord,
+    Session {
+        named: bool,
+        fresh: bool,
+        mutations: Value,
+        port: u16,
+    },
 }
 
 async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Change) -> Vec<u8> {
@@ -63,7 +70,34 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             "DstPorts":[{"IP":"100.64.0.2","Ports":{"First":2022,"Last":2022}}]}]})];
     let expired = json!({"NodeID":7,"KeyExpiry":"1970-01-01T00:00:00Z"});
     let online = json!({"NodeID":7,"Online":true});
+    let mut port = 2022;
+    let mut split = 0;
     match change {
+        Change::Session {
+            named,
+            fresh,
+            mutations,
+            port: probe,
+        } => {
+            port = probe;
+            if named {
+                let rules = updates[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("PacketFilter")
+                    .unwrap();
+                updates[0]["PacketFilters"] = json!({"temporary": rules});
+            }
+            if fresh {
+                split = updates.len();
+                updates.push(json!({"KeepAlive":true}));
+            }
+            let mut next = json!({"Node": updates[0]["Node"], "Peers": [peer]});
+            next.as_object_mut()
+                .unwrap()
+                .extend(mutations.as_object().unwrap().clone());
+            updates.push(next);
+        }
         Change::None => {}
         Change::Expire => updates.push(json!({"PeersChangedPatch":[expired]})),
         Change::RotateThenOnline => updates.push(json!({"PeersChangedPatch":[
@@ -85,27 +119,31 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         }
     }
 
-    let mut bytes = Vec::new();
-    for v in &updates {
-        let frame = serde_json::to_vec(v).unwrap();
-        bytes.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
-        bytes.extend(frame);
+    let mut id = None;
+    for frames in [&updates[..split], &updates[split..]] {
+        if frames.is_empty() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        for v in frames {
+            let frame = serde_json::to_vec(v).unwrap();
+            bytes.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
+            bytes.extend(frame);
+        }
+        let mut stream = std::pin::pin!(super::map_updates(&bytes[..]));
+        for _ in frames {
+            tracker.ask(stream.next().await.unwrap()).await.unwrap();
+        }
+        assert!(stream.next().await.is_none());
+        // If the peer disappeared, still try the previous path.
+        let txn = env
+            .kv_store()
+            .begin_ro_transaction(crate::peer_tracker::KV_OWNER);
+        if let Some((peer_id, _)) = txn.Peers.into_iter().next() {
+            id = Some(*peer_id);
+        }
     }
-    let mut stream = std::pin::pin!(super::expiry::map_stream(&bytes[..]));
-    for _ in &updates {
-        tracker
-            .ask(Arc::new(stream.next().await.unwrap()))
-            .await
-            .unwrap();
-    }
-    let id = *env
-        .kv_store()
-        .begin_ro_transaction(crate::peer_tracker::KV_OWNER)
-        .Peers
-        .into_iter()
-        .next()
-        .unwrap()
-        .0;
+    let id = id.expect("first map includes the peer");
 
     // Only the simulated remote controls its source. The receiver uses
     // the real control-plane route and a rule for exactly one source IP.
@@ -135,7 +173,7 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         .table
         .insert(id, (4.into(), to_a.clone()));
     let hello = a
-        .process_outbound(vec![packet(1), packet(2), packet(9)])
+        .process_outbound(vec![packet(1, port), packet(2, port), packet(9, port)])
         .to_peers
         .remove(&(5.into(), to_b.clone()))
         .unwrap();
@@ -212,4 +250,79 @@ async fn default_route_does_not_grant_an_unassigned_tailnet_identity() {
     let direct = deliver(true, 9, false, Change::None).await;
     let relay = deliver(true, 9, true, Change::None).await;
     assert_eq!((direct, relay), (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn filters_are_scoped_to_one_control_session() {
+    let dns = json!({"PacketFilters": {"only-dns": [{
+        "SrcIPs": ["100.64.0.1"], "IPProto": [17],
+        "DstPorts": [{"IP": "100.64.0.2", "Ports": {"First": 53, "Last": 53}}]
+    }]}});
+    for relay in [false, true] {
+        for named in [false, true] {
+            for (fresh, mutations, port, want) in [
+                // A full Peers list alone does not start a new session.
+                (false, json!({}), 2022, vec![1]),
+                (false, dns.clone(), 2022, vec![1]),
+                (
+                    false,
+                    json!({"KeepAlive":true,"PacketFilters":{"*":null}}),
+                    2022,
+                    vec![1],
+                ),
+                (true, dns.clone(), 2022, vec![]),
+                (true, dns.clone(), 53, vec![1]),
+                (true, json!({}), 2022, vec![]),
+                (true, json!({"PacketFilter":[]}), 2022, vec![]),
+                (true, json!({"PacketFilters":{"*":null}}), 2022, vec![]),
+            ] {
+                let got = deliver(
+                    false,
+                    1,
+                    relay,
+                    Change::Session {
+                        named,
+                        fresh,
+                        mutations: mutations.clone(),
+                        port,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    got, want,
+                    "relay={relay} named={named} fresh={fresh} port={port} map={mutations}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_first_map_cannot_reuse_nodes() {
+    for relay in [false, true] {
+        for mut mutations in [
+            json!({"Node": null}),
+            json!({"Peers": null}),
+            json!({"Peers": null, "OnlineChange": {"7": true}}),
+        ] {
+            // Even an explicit new allow rule needs both nodes in its stream.
+            mutations["PacketFilter"] = json!([{
+                "SrcIPs":["100.64.0.1"], "IPProto":[17],
+                "DstPorts":[{"IP":"100.64.0.2","Ports":{"First":2022,"Last":2022}}]
+            }]);
+            let got = deliver(
+                false,
+                1,
+                relay,
+                Change::Session {
+                    named: false,
+                    fresh: true,
+                    mutations,
+                    port: 2022,
+                },
+            )
+            .await;
+            assert!(got.is_empty());
+        }
+    }
 }

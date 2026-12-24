@@ -19,12 +19,13 @@ use ts_control::Node;
 use ts_dataplane::{NetworkMap, async_tokio::DataPlane};
 use ts_transport::{OverlayTransportId, PeerId};
 
-use crate::{Error, env::Env, kv};
+use crate::{Error, control_runner::MapUpdate, env::Env, kv};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     dataplane: Arc<DataPlane>,
     transport: OverlayTransportId,
+    session: Option<Arc<()>>,
     local: Option<Node>,
     filter: ts_packetfilter::CheckingFilter<
         ts_packetfilter::HashbrownFilter,
@@ -86,12 +87,13 @@ impl kameo::Actor for PeerTracker {
         (env, dataplane, transport): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
-        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<Arc<MapUpdate>>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
             dataplane,
             transport,
+            session: None,
             local: None,
             filter: Default::default(),
             installed_filter: Arc::new(ts_packetfilter::DropAllFilter),
@@ -217,14 +219,11 @@ pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
 }
 
-impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
+impl Message<Arc<MapUpdate>> for PeerTracker {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        msg: Arc<ts_control::StateUpdate>,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) {
+    async fn handle(&mut self, update: Arc<MapUpdate>, ctx: &mut Context<Self, Self::Reply>) {
+        let msg = &update.state;
         if msg.peer_update.is_none() && msg.node.is_none() && msg.packetfilter.is_none() {
             return;
         }
@@ -235,8 +234,24 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         let dataplane = self.dataplane.clone();
         let changes = dataplane
             .update(|core| {
-                let changes = match &msg.peer_update {
-                    Some(update) => match self.update_peers(update) {
+                // ControlRunner can reconnect while this actor stays alive.
+                // A fresh stream starts empty. Never combine its peer map
+                // with a local identity or named rules from a prior stream.
+                let fresh = self
+                    .session
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, &update.session));
+                if fresh {
+                    self.session = Some(update.session.clone());
+                    self.local = None;
+                    self.filter = Default::default();
+                    self.installed_filter = Arc::new(ts_packetfilter::DropAllFilter);
+                }
+
+                let empty = ts_control::PeerUpdate::Full(Vec::new());
+                let peers = msg.peer_update.as_ref().or(fresh.then_some(&empty));
+                let changes = match peers {
+                    Some(update) => match self.update_peers(update, fresh) {
                         Some(state) => Some(state),
                         None => {
                             // A rejected delta leaves no trustworthy base for
@@ -271,6 +286,14 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                         next.add_peer(*id, peer.node_key, peer.node_key_expiry, node_routes(peer));
                     }
                     core.install(next);
+                } else if fresh {
+                    // A partial first frame must withdraw the old map too.
+                    core.install(NetworkMap::new(
+                        [],
+                        self.transport,
+                        None,
+                        Arc::new(ts_packetfilter::DropAllFilter),
+                    ));
                 }
                 Ok(changes)
             })
@@ -290,7 +313,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 }
 
 impl PeerTracker {
-    fn update_peers(&self, peer_update: &ts_control::PeerUpdate) -> Option<PeerState> {
+    fn update_peers(&self, peer_update: &ts_control::PeerUpdate, fresh: bool) -> Option<PeerState> {
         let mut upserts = HashSet::new();
         let mut deletions = HashSet::default();
 
@@ -328,6 +351,14 @@ impl PeerTracker {
                     upsert,
                 } => {
                     tracing::trace!("delta peer update");
+                    if fresh {
+                        // A leading delta has no base. Only its complete
+                        // upserts can supply peers for this session.
+                        txn.Peers.retain(|id, _| {
+                            deletions.insert(*id);
+                            false
+                        });
+                    }
 
                     for peer in remove {
                         let Some(id) = txn.Peers.indexes().control_id().delete(peer) else {

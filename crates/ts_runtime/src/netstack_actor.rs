@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use ts_dataplane::async_tokio::{OverlayTx, Rx, ToOverlay};
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, env::Env, task::Task};
+use crate::{Error, control_runner::MapUpdate, env::Env, task::Task};
 
 mod device;
 #[cfg(test)]
@@ -36,7 +36,7 @@ impl kameo::Actor for NetstackActor {
         (env, config, id, netstack_up, netstack_down): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
-        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<Arc<MapUpdate>>(&slf).await?;
 
         // The supervised task owns the receiver until cancellation. Its
         // replacement can then take over the same channel on restart.
@@ -79,15 +79,11 @@ impl Message<GetChannel> for NetstackActor {
     }
 }
 
-impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
+impl Message<Arc<MapUpdate>> for NetstackActor {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let Some(self_node) = &msg.node else {
+    async fn handle(&mut self, msg: Arc<MapUpdate>, _ctx: &mut Context<Self, Self::Reply>) {
+        let Some(self_node) = &msg.state.node else {
             return;
         };
 

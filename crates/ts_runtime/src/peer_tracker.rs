@@ -16,18 +16,35 @@ use kameo::{
 };
 use ts_bart::RoutingTable;
 use ts_control::Node;
-use ts_transport::PeerId;
+use ts_dataplane::{NetworkMap, async_tokio::DataPlane};
+use ts_transport::{OverlayTransportId, PeerId};
 
 use crate::{Error, env::Env, kv};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
+    dataplane: Arc<DataPlane>,
+    transport: OverlayTransportId,
+    local: Option<Node>,
+    filter: ts_packetfilter::CheckingFilter<
+        ts_packetfilter::HashbrownFilter,
+        ts_bart_packetfilter::BartFilter,
+    >,
+    installed_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
     seen_state_update: bool,
     pending_requests: Vec<Pending>,
     env: Env,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
+
+fn node_routes(node: &Node) -> impl Iterator<Item = ipnet::IpNet> {
+    let address = &node.tailnet_address;
+    NetworkMap::node_routes(
+        &node.accepted_routes,
+        [address.ipv4.addr().into(), address.ipv6.addr().into()],
+    )
+}
 
 impl PeerTracker {
     fn peer_by_name_opt(&self, name: &str) -> Option<Node> {
@@ -62,14 +79,22 @@ impl PeerTracker {
 }
 
 impl kameo::Actor for PeerTracker {
-    type Args = Env;
+    type Args = (Env, Arc<DataPlane>, OverlayTransportId);
     type Error = Error;
 
-    async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start(
+        (env, dataplane, transport): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
+            dataplane,
+            transport,
+            local: None,
+            filter: Default::default(),
+            installed_filter: Arc::new(ts_packetfilter::DropAllFilter),
             pending_requests: Default::default(),
             seen_state_update: false,
             env,
@@ -190,7 +215,6 @@ pub use msg_impl::*;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
-    pub upserts: HashSet<PeerId>,
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
@@ -199,13 +223,75 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let Some(peer_update) = &msg.peer_update else {
+        if msg.peer_update.is_none() && msg.node.is_none() && msg.packetfilter.is_none() {
+            return;
+        }
+
+        // This is the single writer for overlay authority. Each message
+        // merges a delta into the preceding complete view. Underlay actors
+        // still publish paths independently, but can never publish grants.
+        let dataplane = self.dataplane.clone();
+        let changes = dataplane
+            .update(|core| {
+                let changes = match &msg.peer_update {
+                    Some(update) => match self.update_peers(update) {
+                        Some(state) => Some(state),
+                        None => {
+                            // A rejected delta leaves no trustworthy base for
+                            // the next partial update. Withdraw and stop.
+                            core.install(NetworkMap::new(
+                                [],
+                                self.transport,
+                                None,
+                                Arc::new(ts_packetfilter::DropAllFilter),
+                            ));
+                            return Err(());
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(node) = &msg.node {
+                    self.local = Some(node.clone());
+                }
+                if let Some((rules, map)) = &msg.packetfilter {
+                    ts_packetfilter_state::apply_update(&mut self.filter, rules.clone(), map);
+                    self.installed_filter = Arc::new(self.filter.clone());
+                }
+                if let Some(local) = &self.local {
+                    let mut next = NetworkMap::new(
+                        node_routes(local),
+                        self.transport,
+                        local.node_key_expiry,
+                        self.installed_filter.clone(),
+                    );
+                    let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+                    for (id, peer) in peers {
+                        next.add_peer(*id, peer.node_key, peer.node_key_expiry, node_routes(peer));
+                    }
+                    core.install(next);
+                }
+                Ok(changes)
+            })
+            .await;
+
+        let Ok(changes) = changes else {
+            ctx.stop();
             return;
         };
+        if let Some(state) = changes {
+            self.service_pending_requests();
+            if let Err(e) = self.env.publish(Arc::new(state)).await {
+                tracing::error!(error = %e, "publishing peer state update");
+            }
+        }
+    }
+}
 
-        let mut upserts = HashSet::default();
+impl PeerTracker {
+    fn update_peers(&self, peer_update: &ts_control::PeerUpdate) -> Option<PeerState> {
+        let mut upserts = HashSet::new();
         let mut deletions = HashSet::default();
 
         {
@@ -287,23 +373,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 }
                 Err(e @ ts_kv_store::Error::NonUniqueIndexKey(_)) => {
                     tracing::error!(error = %e, "discarding peer update");
-                    return;
+                    return None;
                 }
                 Err(ts_kv_store::Error::TransactionFailed) => {
-                    panic!("Committing transaction failed");
+                    tracing::error!("peer transaction failed");
+                    return None;
                 }
             }
         }
 
-        self.service_pending_requests();
-
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(PeerState { upserts, deletions }))
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer state update");
-        }
+        Some(PeerState { deletions })
     }
 }
 

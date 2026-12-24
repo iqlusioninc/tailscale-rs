@@ -4,11 +4,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use ts_bart::RoutingTable;
-use ts_dataplane::overlay_router::{
-    inbound::RouteAction as InboundRouteAction, outbound::RouteAction as OutboundRouteAction,
-};
-use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 
 use crate::{
     Error,
@@ -19,7 +15,6 @@ use crate::{
 };
 
 pub struct RouteUpdater {
-    default_overlay_transport: OverlayTransportId,
     /// Map of all available DERP regions to the ID of the underlay transport that handles that
     /// region.
     derp_transport_map: DerpTransportMap,
@@ -75,12 +70,6 @@ impl RouteUpdater {
             span.record("ep", tracing::field::debug(&ep));
 
             tracing::trace!(?ep, ?transport_id, "selected route for peer");
-
-            for route in &peer.accepted_routes {
-                routes
-                    .overlay_out_routes
-                    .insert(*route, OutboundRouteAction::Wireguard(*id));
-            }
         }
 
         routes
@@ -102,32 +91,22 @@ impl RouteUpdater {
 }
 
 impl kameo::Actor for RouteUpdater {
-    type Args = (Env, OverlayTransportId);
+    type Args = Env;
     type Error = Error;
 
-    async fn on_start(
-        (env, default_transport): Self::Args,
-        slf: ActorRef<Self>,
-    ) -> Result<Self, Self::Error> {
+    async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
-        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<DerpTransportMap>(&slf).await?;
         env.subscribe::<BestPaths>(&slf).await?;
 
         env.register(None, &slf).await?;
 
         Ok(Self {
-            default_overlay_transport: default_transport,
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
             env,
         })
     }
-}
-
-#[derive(Clone)]
-pub struct SelfRouteUpdate {
-    pub overlay_in_routes: Arc<ts_bart::Table<InboundRouteAction>>,
 }
 
 #[derive(Clone)]
@@ -138,24 +117,13 @@ pub struct PeerRouteUpdate {
 #[derive(Default)]
 pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
-    pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
 impl Message<Arc<PeerState>> for RouteUpdater {
     type Reply = ();
 
     async fn handle(&mut self, _msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        let new_routes = self.build_peer_routes();
-
-        if let Err(e) = self
-            .env
-            .publish(PeerRouteUpdate {
-                inner: Arc::new(new_routes),
-            })
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer route update");
-        }
+        self.publish_peer_routes().await;
     }
 }
 
@@ -171,41 +139,6 @@ impl Message<DerpTransportMap> for RouteUpdater {
 
         self.derp_transport_map = msg;
         self.publish_peer_routes().await;
-    }
-}
-
-impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let Some(node) = msg.node.as_ref() else {
-            return;
-        };
-
-        let mut out = ts_bart::Table::default();
-
-        tracing::debug!(accepted_routes = ?node.accepted_routes, "populating accepted routes");
-
-        for &accepted_route in &node.accepted_routes {
-            out.insert(
-                accepted_route,
-                InboundRouteAction::ToOverlay(self.default_overlay_transport),
-            );
-        }
-
-        if let Err(e) = self
-            .env
-            .publish(SelfRouteUpdate {
-                overlay_in_routes: Arc::new(out),
-            })
-            .await
-        {
-            tracing::error!(error = %e, "publishing self route update");
-        }
     }
 }
 

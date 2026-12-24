@@ -27,6 +27,11 @@ pub struct Router {
 pub type Result = HashMap<OverlayTransportId, Vec<PacketMut>>;
 
 impl Router {
+    /// Does this publication still assign the address to the local overlay?
+    pub(crate) fn owns(&self, address: std::net::IpAddr) -> bool {
+        matches!(self.table.lookup(address), Some(RouteAction::ToOverlay(_)))
+    }
+
     /// Assigns a batch of packets to their next hop.
     ///
     /// Packets that don't match any routes are dropped.

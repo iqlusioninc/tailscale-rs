@@ -12,6 +12,11 @@ const MAX_QUEUED_PER_PEER: usize = 32;
 pub struct Queue(VecDeque<PacketMut>);
 
 impl Queue {
+    /// Drop pending plaintext whose original authorization has ended.
+    pub fn retain(&mut self, keep: impl FnMut(&PacketMut) -> bool) {
+        self.0.retain(keep);
+    }
+
     /// Append packets to the queue, dropping older packets as needed.
     pub fn append(&mut self, packets: Vec<PacketMut>) {
         let new_packets = min(packets.len(), MAX_QUEUED_PER_PEER);

@@ -9,23 +9,14 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+    ActivePeers, DiscoBatch, FromUnderlay, OverlayTx, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
 use ts_util::fmt::{AsHexExt, HexCase};
 
-use crate::{
-    Error, Task,
-    env::Env,
-    packetfilter::PacketFilterState,
-    peer_tracker::PeerState,
-    route_updater::{PeerRouteUpdate, SelfRouteUpdate},
-    src_filter::SourceFilterState,
-};
-
-const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
+use crate::{Error, Task, env::Env, route_updater::PeerRouteUpdate};
 
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
@@ -37,8 +28,14 @@ impl DataplaneActor {
     #[message]
     pub async fn new_overlay_transport(
         &self,
-    ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
-        self.dataplane.new_overlay_transport().await
+    ) -> (
+        OverlayTransportId,
+        OverlayTx,
+        Rx<ToOverlay>,
+        Arc<ts_dataplane::async_tokio::DataPlane>,
+    ) {
+        let (id, tx, rx) = self.dataplane.new_overlay_transport().await;
+        (id, tx, rx, self.dataplane.clone())
     }
 
     #[message]
@@ -124,10 +121,6 @@ impl kameo::Actor for DataplaneActor {
         );
 
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
-        env.subscribe::<SelfRouteUpdate>(&slf).await?;
-        env.subscribe::<PacketFilterState>(&slf).await?;
-        env.subscribe::<SourceFilterState>(&slf).await?;
-        env.subscribe::<Arc<PeerState>>(&slf).await?;
 
         let task_dataplane = dataplane.clone();
 
@@ -267,83 +260,7 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         tracing::trace!("applying peer route update");
 
         let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
-    }
-}
-
-impl Message<SelfRouteUpdate> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: SelfRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
-        {
-            let dp = &mut *self.dataplane.inner().await;
-            dp.or_in.swap(msg.overlay_in_routes.as_ref().clone());
-        }
-
-        tracing::trace!("applied self route update");
-    }
-}
-
-impl Message<PacketFilterState> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
-        {
-            let dp = &mut *self.dataplane.inner().await;
-            dp.packet_filter = msg.0;
-        }
-
-        tracing::trace!("applied new packet filter");
-    }
-}
-
-impl Message<SourceFilterState> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
-        {
-            let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
-        }
-
-        tracing::trace!("applied new source filter");
-    }
-}
-
-impl Message<Arc<PeerState>> for DataplaneActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        {
-            let mut dp = self.dataplane.inner().await;
-            let wg = &mut dp.wireguard;
-            let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
-
-            // Retire old identities first, including a key reassigned in
-            // this update. Unchanged node keys keep their live sessions.
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
-            }
-            let mut updates = Vec::with_capacity(msg.upserts.len());
-            for &upsert in &msg.upserts {
-                let id = ts_tunnel::PeerId(upsert.0);
-                let key = peers.with(&upsert, |node| node.node_key);
-                if wg.peer_key(id) != key {
-                    wg.remove_peer(id);
-                }
-                if let Some(key) = key {
-                    updates.push(ts_tunnel::PeerConfig::new(id, key, [0; 32]));
-                }
-            }
-            for config in updates {
-                if !wg.upsert_peer(config) {
-                    tracing::warn!("could not install WireGuard peer");
-                }
-            }
-        }
-
-        tracing::trace!("applied new peer state");
     }
 }

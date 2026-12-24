@@ -1,0 +1,38 @@
+// Does the authenticated sender still own the source, or does the
+// original recipient still own the queued packet's destination?
+struct Peer(u64);
+struct Timestamp(u64);
+
+struct Deadline {
+    finite: bool,
+    until: Timestamp,
+}
+
+struct Lookup {
+    peer: Peer,
+    owner: Peer,
+    routed: bool,
+    now: Timestamp,
+}
+
+predicate live(limit: Deadline, route: Lookup) {
+    require !limit.finite || route.now < limit.until;
+}
+
+predicate packet(route: Lookup, local: Deadline, remote: Deadline) {
+    require route.routed;
+    require route.owner == route.peer;
+    require live(local, route);
+    require live(remote, route);
+}
+
+entry packet {
+    route.routed = flag:0;
+    local.finite = flag:1;
+    remote.finite = flag:2;
+    route.peer = word:0;
+    route.owner = word:1;
+    route.now = word:2;
+    local.until = word:3;
+    remote.until = word:4;
+}

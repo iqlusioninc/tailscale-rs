@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    ops::DerefMut,
+    ops::{Deref, DerefMut},
     sync::{Arc, atomic::AtomicU32},
 };
 
@@ -12,7 +12,7 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{InboundResult, OutboundResult, underlay_router};
+use crate::{InboundResult, OutboundResult, generation::Generation, underlay_router};
 
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
@@ -27,6 +27,79 @@ use crate::{InboundResult, OutboundResult, underlay_router};
 pub type ToOverlay = Vec<PacketMut>;
 /// Packet batches received from an overlay.
 pub type FromOverlay = (OverlayTransportId, Vec<PacketMut>);
+
+// The SDK sends one packet per batch. Reserve room before smoltcp builds it
+// so congestion can stop the producer without staging unbound plaintext.
+const OVERLAY_CAPACITY: usize = 256;
+
+struct Pending {
+    generation: Generation,
+    batch: FromOverlay,
+}
+
+/// Bounded input to the data plane. An opaque allocation identifies one
+/// uninterrupted assignment of outbound addresses, keys, and deadlines.
+/// Queues hold only that identity, never a copy of the old network map.
+#[derive(Clone, Debug)]
+pub struct OverlayTx {
+    tx: mpsc::Sender<Pending>,
+    current: watch::Sender<Generation>,
+}
+
+/// Space for one batch. An idle reservation carries no authority to send.
+pub struct OverlayPermit {
+    slot: mpsc::OwnedPermit<Pending>,
+    current: watch::Sender<Generation>,
+}
+
+impl OverlayTx {
+    /// Wait until the data plane stops accepting packets.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    /// Enqueue a batch without waiting. A full channel returns the batch.
+    pub fn send(&self, batch: FromOverlay) -> Result<(), mpsc::error::TrySendError<FromOverlay>> {
+        use mpsc::error::TrySendError::{Closed, Full};
+        let generation = self.current.borrow().clone();
+        self.tx
+            .try_send(Pending { generation, batch })
+            .map_err(|err| match err {
+                Full(p) => Full(p.batch),
+                Closed(p) => Closed(p.batch),
+            })
+    }
+
+    /// Try to reserve a slot for a synchronous packet producer.
+    pub fn try_reserve(&self) -> Option<OverlayPermit> {
+        Some(OverlayPermit {
+            slot: self.tx.clone().try_reserve_owned().ok()?,
+            current: self.current.clone(),
+        })
+    }
+
+    /// Wait for queue space or shutdown without polling a timer.
+    pub fn reserve(&self) -> impl Future<Output = Option<OverlayPermit>> + Send + 'static {
+        let Self { tx, current } = self.clone();
+        async move {
+            Some(OverlayPermit {
+                slot: tx.reserve_owned().await.ok()?,
+                current,
+            })
+        }
+    }
+}
+
+impl OverlayPermit {
+    /// Capture the generation before writing any plaintext. If the map
+    /// changes inside the producer, the consumer will reject the batch.
+    pub fn send_with<R>(self, build: impl FnOnce() -> (FromOverlay, R)) -> R {
+        let generation = self.current.borrow().clone();
+        let (batch, result) = build();
+        self.slot.send(Pending { generation, batch });
+        result
+    }
+}
 
 /// Packet batches sent to an underlay.
 pub type ToUnderlay = (DynEndpoint, Vec<PacketMut>);
@@ -58,7 +131,7 @@ pub struct DataPlane {
     // These are the senders handed out in new_*_transport, just held here so we can clone them, we
     // never send to them.
     underlay_down: Tx<FromUnderlay>,
-    overlay_up: Tx<FromOverlay>,
+    overlay_up: OverlayTx,
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
@@ -85,7 +158,7 @@ struct CoreState {
 /// State that must be held during async polling.
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
-    from_overlay: Rx<FromOverlay>,
+    from_overlay: mpsc::Receiver<Pending>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: Rx<FromUnderlay>,
 }
@@ -107,7 +180,7 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
-        let (overlay_up, overlay_down) = mpsc::unbounded_channel();
+        let (tx, overlay_down) = mpsc::channel(OVERLAY_CAPACITY);
         let (underlay_down, underlay_up) = mpsc::unbounded_channel();
 
         let (disco_tx, disco_rx) = mpsc::unbounded_channel();
@@ -115,6 +188,10 @@ impl DataPlane {
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
         let sync = crate::DataPlane::new(my_key);
+        let overlay_up = OverlayTx {
+            tx,
+            current: watch::Sender::new(sync.outbound_generation.clone()),
+        };
 
         let dp = Self {
             underlay_down,
@@ -171,9 +248,7 @@ impl DataPlane {
     ///
     /// The channels handed back are for an overlay to send messages to the dataplane
     /// (`FromOverlay`) and receive messages from the dataplane (`ToOverlay`).
-    pub async fn new_overlay_transport(
-        &self,
-    ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
+    pub async fn new_overlay_transport(&self) -> (OverlayTransportId, OverlayTx, Rx<ToOverlay>) {
         let id = self
             .next_overlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -220,7 +295,7 @@ impl DataPlane {
     #[tracing::instrument(skip_all)]
     pub async fn step(&self) {
         enum SelectResult {
-            OverlayDown(FromOverlay),
+            OverlayDown(Pending),
             UnderlayUp(FromUnderlay),
             TransportsChanged,
             Event,
@@ -253,10 +328,7 @@ impl DataPlane {
 
             tokio::select! {
                 overlay_pkts = overlay_down.recv() => {
-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
-                    tracing::trace!(n_overlay_pkts = overlay_pkts.len());
-
-                    SelectResult::OverlayDown((overlay_id, overlay_pkts))
+                    SelectResult::OverlayDown(overlay_pkts.unwrap())
                 }
 
                 underlay_pkts = underlay_up.recv() => {
@@ -289,7 +361,15 @@ impl DataPlane {
         let mut possible_gc = false;
 
         let (to_peers, to_local) = match select_result {
-            SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
+            SelectResult::OverlayDown(Pending {
+                generation,
+                batch: (_, overlay_down),
+            }) => {
+                // Dequeue and dispatch straddle the core lock. Compare here,
+                // under that lock, then route and enforce the current time.
+                if !core.sync.outbound_generation.admits(&generation) {
+                    return;
+                }
                 let OutboundResult { to_peers, loopback } =
                     core.sync.process_outbound(overlay_down);
 
@@ -359,14 +439,55 @@ impl DataPlane {
         }
     }
 
+    /// Apply an ordered control update under the packet-processing lock.
+    /// A new credential deadline can precede the current sleep. A stored
+    /// notification also covers an update between deadline lookup and wait.
+    pub async fn update<R>(&self, apply: impl FnOnce(&mut crate::DataPlane) -> R) -> R {
+        let result = apply(&mut *self.inner().await);
+        self.transports_changed.notify_one();
+        result
+    }
+
     /// Get a mutable reference to the inner [`crate::DataPlane`].
     ///
     /// Primarily intended for mutating the routing tables.
     ///
     /// The returned value is a mutex guard, so limit how long it's held.
     pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
-        let core = self.core_state.lock().await;
-        tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
+        CoreGuard {
+            core: self.core_state.lock().await,
+            current: &self.overlay_up.current,
+        }
+    }
+}
+
+// Publish the generation before unlocking, including for direct users of
+// inner(). A concurrent producer can only capture the old generation (then
+// fail closed at dispatch) or the one belonging to this complete update.
+struct CoreGuard<'a> {
+    core: tokio::sync::MutexGuard<'a, CoreState>,
+    current: &'a watch::Sender<Generation>,
+}
+
+impl Deref for CoreGuard<'_> {
+    type Target = crate::DataPlane;
+    fn deref(&self) -> &Self::Target {
+        &self.core.sync
+    }
+}
+
+impl DerefMut for CoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core.sync
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        let next = &self.core.sync.outbound_generation;
+        if !next.admits(&self.current.borrow()) {
+            self.current.send_replace(next.clone());
+        }
     }
 }
 

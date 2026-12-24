@@ -16,7 +16,7 @@ ts_keys.workspace = true
 ts_packet.workspace = true
 ts_time.workspace = true
 rand.workspace = true
-sanstun = { package = "iq-sanstun", version = "=0.2.1", default-features = false, features = ["std", "rust-crypto"] }
+sanstun = { package = "iq-sanstun", version = "0.2.1", default-features = false, features = ["std", "rust-crypto"] }
 zeroize.workspace = true
 
 [dev-dependencies]

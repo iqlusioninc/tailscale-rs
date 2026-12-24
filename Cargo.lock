@@ -1872,8 +1872,11 @@ dependencies = [
  "bitrs",
  "bytes",
  "etherparse",
+ "ipnet",
  "iq-ts-tunnel",
  "itertools 0.15.0",
+ "jiff 1.1.0",
+ "shikaku",
  "tokio",
  "tracing",
  "ts_bart",
@@ -1893,11 +1896,13 @@ dependencies = [
  "futures-util",
  "ipnet",
  "iq-ts-dataplane",
- "iq-ts-tunnel",
  "itertools 0.15.0",
+ "jiff 1.1.0",
  "kameo",
  "kameo_actors",
  "rand 0.10.4",
+ "serde",
+ "serde_json",
  "smallvec",
  "smol_str",
  "thiserror 2.0.21",
@@ -1909,6 +1914,7 @@ dependencies = [
  "ts_bart",
  "ts_bart_packetfilter",
  "ts_control",
+ "ts_control_serde",
  "ts_derp",
  "ts_disco_protocol",
  "ts_keys",
@@ -3570,6 +3576,12 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
+
+[[package]]
+name = "shikaku"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c364a6c14538724e904dd7f2ed5c1327a47c28af8b28f5a693be4cbc76d84960"
 
 [[package]]
 name = "shlex"

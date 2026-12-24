@@ -8,7 +8,7 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId};
 
 /// An outbound routing action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RouteAction {
     /// Drop the packet.
     ///
@@ -41,6 +41,34 @@ pub struct Result {
 }
 
 impl Router {
+    /// Resolve the exact address under the same longest-prefix rule used
+    /// at admission. Local and drop routes never name a remote peer.
+    pub(crate) fn owner(&self, addr: std::net::IpAddr) -> Option<PeerId> {
+        match self.table.lookup(addr)? {
+            RouteAction::Wireguard(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Exclude a local address or a reserved range from covering routes.
+    pub(crate) fn reserve(&mut self, route: ipnet::IpNet) {
+        self.table.insert(route, RouteAction::Drop);
+    }
+
+    pub(crate) fn insert(&mut self, route: ipnet::IpNet, peer: PeerId) {
+        // A more specific prefix can name a peer inside a reserved range.
+        // An exact reservation, including an ambiguous claim by two peers,
+        // always wins, independently of the order of control records.
+        let action = RouteAction::Wireguard(peer);
+        match self.table.lookup_prefix_exact(route) {
+            None => {
+                self.table.insert(route, action);
+            }
+            Some(previous) if *previous != action => self.reserve(route),
+            Some(_) => {}
+        }
+    }
+
     /// Assigns a batch of packets to their next hop.
     ///
     /// Packets that don't match any routes are dropped.

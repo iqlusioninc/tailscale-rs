@@ -24,6 +24,27 @@ use crate::{
 
 mod expiry;
 
+/// A fresh map request has no resume handle. Its deltas can only refer
+/// to state from this response. Keep the identity on every frame, even
+/// across initial keepalives and retained-bus replay.
+#[derive(Debug)]
+pub(crate) struct MapUpdate {
+    pub(crate) session: Arc<()>,
+    pub(crate) state: StateUpdate,
+}
+
+fn map_updates(
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> impl futures::Stream<Item = Arc<MapUpdate>> {
+    let session = Arc::new(());
+    expiry::map_stream(reader).map(move |state| {
+        Arc::new(MapUpdate {
+            session: session.clone(),
+            state,
+        })
+    })
+}
+
 /// Actor responsible for maintaining the connection to control.
 ///
 /// This actor is responsible for proxying the map response stream onto the message bus.
@@ -413,7 +434,7 @@ impl Message<RegisterResult> for ControlRunner {
             .await
             .unwrap();
 
-        let stream = expiry::map_stream(reader).map(Arc::new);
+        let stream = map_updates(reader);
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
     }
@@ -425,15 +446,15 @@ enum PendingNodeRequest {
     SelfNode(ReplySender<Option<Node>>),
 }
 
-impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+impl Message<StreamMessage<Arc<MapUpdate>, (), ()>> for ControlRunner {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        msg: StreamMessage<Arc<StateUpdate>, (), ()>,
+        msg: StreamMessage<Arc<MapUpdate>, (), ()>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let msg = match msg {
+        let update = match msg {
             StreamMessage::Started(_) => {
                 tracing::trace!("started listening to state updates");
                 return;
@@ -448,8 +469,9 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         };
 
+        let msg = &update.state;
         if let RegState::Registered(conn) = &self.state {
-            let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
+            let _ = handle_ping(msg, &self.params.config.server_url, conn).await;
         }
 
         if let Some(dial_plan) = &msg.dial_plan
@@ -482,7 +504,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             txn.commit().unwrap();
         }
 
-        if let Err(e) = self.params.env.publish(msg).await {
+        if let Err(e) = self.params.env.publish(update).await {
             tracing::error!(error = %e, "publishing netmap update");
         }
 

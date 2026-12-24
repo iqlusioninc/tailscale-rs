@@ -2,7 +2,8 @@
 //!
 //! Its public node omits Expired, and its decoder keeps only the last
 //! patch per ID on deltas and no patches on full peer lists. Use upstream
-//! wire types for patches and retire this adapter when both are preserved.
+//! wire types for patches and ignore map changes on keepalives. Retire
+//! this adapter once the upstream decoder handles all three cases.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +19,7 @@ const MAX_FRAME: u32 = 256 << 20;
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Marks<'a> {
+    keep_alive: Option<bool>,
     node: Option<Mark>,
     peers: Option<Vec<Mark>>,
     peers_changed: Option<Vec<Mark>>,
@@ -35,6 +37,16 @@ struct Mark {
 
 impl Marks<'_> {
     fn apply(self, update: &mut StateUpdate, expired: &mut HashSet<NodeId>) {
+        // tailcfg.MapResponse allows ping and browser requests on
+        // keepalives, but never changes map state or expiry history.
+        if self.keep_alive == Some(true) {
+            update.node = None;
+            update.peer_update = None;
+            update.packetfilter = None;
+            update.derp = None;
+            update.dial_plan = None;
+            return;
+        }
         // A self record is always a full record. Peer patches cannot change it.
         if self.node.is_some_and(|m| m.expired)
             && let Some(local) = &mut update.node

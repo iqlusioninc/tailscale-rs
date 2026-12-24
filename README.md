@@ -59,6 +59,13 @@ the outbound peer and checks who owns a decrypted source. The tailnet filter
 still decides which incoming traffic reaches local sockets. A path change
 only changes how to reach the peer.
 
+A fresh control stream starts with no inherited packet rules, peers or
+local identity. The SDK does not request stream resumption. It keeps the
+last map subject to its deadlines during disconnection and replaces it
+atomically on the first node, peer or filter update of the new stream.
+Keepalives cannot change this state. Updates within one stream can omit
+unchanged fields, even when supplying a complete peer list.
+
 Inbound filtering requires a complete TCP or UDP header. The SDK drops
 fragmented inner IPv4 packets and inner IPv6 packets carrying a Fragment
 header, including atomic fragments. Otherwise a stack could reassemble a
@@ -101,7 +108,8 @@ and can lose sparse changes for the same node. The runtime reads the flags
 and ordered `PeersChangedPatch` records alongside the upstream decoder.
 It applies patches after the full nodes in each frame. A future `KeyExpiry`
 alone cannot undo explicit expiry. A fresh node record can clear the flag.
-Remove this adapter once the upstream client preserves both kinds of state.
+It also ignores map changes on keepalives. Remove this adapter once the
+upstream client handles all three cases.
 
 ## Validation
 

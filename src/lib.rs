@@ -251,7 +251,8 @@ impl Device {
     /// Approval waits for control to accept the map stream request. The first
     /// map can arrive later. A subsequent call can report a new decision.
     /// On denial, the peer tracker withdraws the old map before this method
-    /// reports [`Error::AuthKeyRejected`]. Transport failures trigger reconnects.
+    /// reports [`Error::AuthKeyRejected`]. This includes loss of machine
+    /// approval on a replacement node. A lost map stream triggers a reconnect.
     pub async fn is_authorized(&self) -> Result<AuthState, Error> {
         self.runtime()?
             .ask(ts_runtime::control_runner::AuthUrl)
@@ -323,6 +324,9 @@ impl Device {
     }
 
     /// Look up a peer by name.
+    ///
+    /// Waits during interactive login. Terminal refusal clears all peers
+    /// and returns `None`. See [`Self::is_authorized`] for the current decision.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
         self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByName {
@@ -333,7 +337,9 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Look up a peer by ip.
+    /// Look up a peer by tailnet IP address.
+    ///
+    /// As with [`Self::peer_by_name`], terminal refusal yields `None`.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
@@ -343,6 +349,8 @@ impl Device {
     }
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
+    ///
+    /// Waits during interactive login and returns an empty list on terminal refusal.
     pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
         self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })

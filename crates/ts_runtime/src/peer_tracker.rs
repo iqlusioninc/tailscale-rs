@@ -32,8 +32,9 @@ pub struct PeerTracker {
         ts_bart_packetfilter::BartFilter,
     >,
     installed_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
-    seen_state_update: bool,
-    pending_requests: Vec<Pending>,
+    // A queue exists only while a first map or interactive login is pending.
+    // After a terminal refusal the committed empty table is authoritative.
+    pending_requests: Option<Vec<Pending>>,
     env: Env,
 }
 
@@ -94,8 +95,7 @@ impl kameo::Actor for PeerTracker {
             local: None,
             filter: Default::default(),
             installed_filter: Arc::new(ts_packetfilter::DropAllFilter),
-            pending_requests: Default::default(),
-            seen_state_update: false,
+            pending_requests: Some(Vec::new()),
             env,
         };
         // The packet core outlives a supervised tracker. A replacement
@@ -132,7 +132,7 @@ mod msg_impl {
     impl PeerTracker {
         /// Lookup a peer by name.
         ///
-        /// Waits until we've received at least one peer update from control.
+        /// Wait for an initial map or a definitive refusal from control.
         #[message(ctx)]
         pub async fn peer_by_name(
             &mut self,
@@ -142,11 +142,10 @@ mod msg_impl {
             let (deleg, sender) = ctx.reply_sender();
             let Some(sender) = sender else { return deleg };
 
-            if !self.seen_state_update {
+            if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = name, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::PeerByName(PeerByName { name }, sender));
+                pending.push(Pending::PeerByName(PeerByName { name }, sender));
 
                 return deleg;
             }
@@ -179,11 +178,10 @@ mod msg_impl {
             let (deleg, sender) = ctx.reply_sender();
             let Some(sender) = sender else { return deleg };
 
-            if !self.seen_state_update {
+            if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
+                pending.push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
 
                 return deleg;
             }
@@ -203,11 +201,10 @@ mod msg_impl {
             let (deleg, sender) = ctx.reply_sender();
             let Some(sender) = sender else { return deleg };
 
-            if !self.seen_state_update {
+            if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
+                pending.push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
 
                 return deleg;
             }
@@ -226,9 +223,13 @@ pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
 }
 
+#[derive(Clone)]
 pub(crate) enum MapCommand {
-    Apply(Arc<MapUpdate>),
+    Apply(MapUpdate),
+    /// Interactive login may still supply a new map.
     Withdraw,
+    /// No more updates are expected. Finish lookups against the empty table.
+    Reject,
 }
 
 impl Message<MapCommand> for PeerTracker {
@@ -239,10 +240,18 @@ impl Message<MapCommand> for PeerTracker {
         command: MapCommand,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        if let MapCommand::Apply(update) = &command
-            && update.state.peer_update.is_none()
-            && update.state.node.is_none()
-            && update.state.packetfilter.is_none()
+        // Only approved frames can supply a map. A machine denial clears
+        // the same state as an explicit refusal from either HTTP endpoint.
+        let frame = match &command {
+            MapCommand::Apply(update) => {
+                update.state.as_ref().ok().map(|msg| (&update.session, msg))
+            }
+            MapCommand::Withdraw | MapCommand::Reject => None,
+        };
+        if let Some((_, msg)) = frame
+            && msg.peer_update.is_none()
+            && msg.node.is_none()
+            && msg.packetfilter.is_none()
         {
             return Ok(());
         }
@@ -253,27 +262,23 @@ impl Message<MapCommand> for PeerTracker {
         let dataplane = self.dataplane.clone();
         let changes = dataplane
             .update(|core| {
-                let MapCommand::Apply(update) = &command else {
-                    // A refusal is not an initial map. New lookups must wait
-                    // for an actual map if interactive registration succeeds.
+                let Some((session, msg)) = frame else {
                     self.reset(None);
-                    self.seen_state_update = false;
                     core.install(self.empty_map());
                     return self
                         .update_peers(&ts_control::PeerUpdate::Full(Vec::new()), true)
                         .map(Some)
                         .ok_or(());
                 };
-                let msg = &update.state;
                 // ControlRunner can reconnect while this actor stays alive.
                 // A fresh stream starts empty. Never combine its peer map
                 // with a local identity or named rules from a prior stream.
                 let fresh = self
                     .session
                     .as_ref()
-                    .is_none_or(|old| !Arc::ptr_eq(old, &update.session));
+                    .is_none_or(|old| !Arc::ptr_eq(old, session));
                 if fresh {
-                    self.reset(Some(update.session.clone()));
+                    self.reset(Some(session.clone()));
                 }
 
                 let empty = ts_control::PeerUpdate::Full(Vec::new());
@@ -321,11 +326,17 @@ impl Message<MapCommand> for PeerTracker {
             ctx.stop();
             return Err(());
         };
+        // Only answer after the packet core and peer indexes agree. Keep
+        // existing waiters across repeated challenges. A terminal refusal
+        // resolves them even if no usable map ever arrived.
+        if matches!(command, MapCommand::Withdraw) {
+            self.pending_requests.get_or_insert_default();
+        } else if changes.is_some() {
+            self.service_pending_requests();
+        }
         // The same writer publishes the local addresses after the packet
         // commit. A partial first frame can also clear the previous node.
-        if self.local.is_none()
-            || matches!(&command, MapCommand::Apply(update) if update.state.node.is_some())
-        {
+        if self.local.is_none() || frame.is_some_and(|(_, msg)| msg.node.is_some()) {
             let addresses = self.local.as_ref().map(|node| {
                 let addr = &node.tailnet_address;
                 [addr.ipv4.addr().into(), addr.ipv6.addr().into()]
@@ -335,13 +346,10 @@ impl Message<MapCommand> for PeerTracker {
                 .await
                 .map_err(|_| ())?;
         }
-        if let Some(state) = changes {
-            if matches!(command, MapCommand::Apply(_)) {
-                self.service_pending_requests();
-            }
-            if let Err(e) = self.env.publish(Arc::new(state)).await {
-                tracing::error!(error = %e, "publishing peer state update");
-            }
+        if let Some(state) = changes
+            && let Err(e) = self.env.publish(Arc::new(state)).await
+        {
+            tracing::error!(error = %e, "publishing peer state update");
         }
         Ok(())
     }
@@ -481,20 +489,15 @@ fn upsert_peer(txn: &mut kv::Transaction, peer: &Node) -> PeerId {
 
 impl PeerTracker {
     fn service_pending_requests(&mut self) {
-        if self.seen_state_update {
+        let Some(pending) = self.pending_requests.take() else {
             return;
+        };
+
+        if !pending.is_empty() {
+            tracing::debug!(n_pending = pending.len(), "servicing pending peer lookups");
         }
 
-        self.seen_state_update = true;
-
-        if !self.pending_requests.is_empty() {
-            tracing::debug!(
-                n_pending = self.pending_requests.len(),
-                "state update received, servicing pending requests"
-            );
-        }
-
-        for req in core::mem::take(&mut self.pending_requests) {
+        for req in pending {
             match req {
                 Pending::PeerByName(PeerByName { name }, reply) => {
                     reply.send(self.peer_by_name_opt(&name));
@@ -507,5 +510,47 @@ impl PeerTracker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Spawn;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn terminal_refusal_completes_waiters_across_interactive_challenges() {
+        let state = ts_keys::NodeState::generate();
+        let (dp, _disco, _stun, _peers) = DataPlane::new(state.node_keys.clone());
+        let tracker = PeerTracker::spawn((Env::new(state), Arc::new(dp), 5.into()));
+        let ip = "100.64.0.1".parse().unwrap();
+
+        let mut name = tracker
+            .ask(PeerByName {
+                name: "a.example".into(),
+            })
+            .enqueue()
+            .await
+            .unwrap();
+        tracker.ask(MapCommand::Withdraw).await.unwrap();
+        let mut address = tracker.ask(PeerByTailnetIp { ip }).enqueue().await.unwrap();
+        let mut routes = tracker
+            .ask(PeerByAcceptedRoute { ip })
+            .enqueue()
+            .await
+            .unwrap();
+
+        // The acknowledgement means the tracker has handled all three
+        // requests. Another login challenge must keep all waiters pending.
+        tracker.ask(MapCommand::Withdraw).await.unwrap();
+        assert!((&mut name).now_or_never().is_none());
+        assert!((&mut address).now_or_never().is_none());
+        assert!((&mut routes).now_or_never().is_none());
+
+        tracker.ask(MapCommand::Reject).await.unwrap();
+        assert!(matches!(name.now_or_never(), Some(Ok(None))));
+        assert!(matches!(address.now_or_never(), Some(Ok(None))));
+        assert!(matches!(routes.now_or_never(), Some(Ok(nodes)) if nodes.is_empty()));
     }
 }

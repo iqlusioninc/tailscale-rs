@@ -1,9 +1,10 @@
-//! Preserve explicit expiry and ordered peer changes through ts_control 0.8.1.
+//! Preserve local machine approval, expiry, and peer changes through ts_control 0.8.1.
 //!
-//! Its public node omits Expired, and its decoder keeps only the last
-//! patch per ID on deltas and no patches on full peer lists. Use upstream
-//! wire types for patches and ignore map changes on keepalives. Retire
-//! this adapter once the upstream decoder handles all three cases.
+//! Its public node omits MachineAuthorized and Expired. Its decoder keeps
+//! only the last patch per ID on deltas and no patches on full peer lists.
+//! Use upstream wire types for patches and ignore map changes on keepalives.
+//! Retire this adapter once the upstream decoder preserves those fields
+//! and applies the patches in order.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +16,10 @@ use ts_control::{NodeId, PeerUpdate, StateUpdate};
 
 // Match the Go client's wire limit in control/controlclient/direct.go.
 const MAX_FRAME: u32 = 256 << 20;
+
+/// A definitive refusal carries no data that could be installed as a map.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MachineDenied;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -33,9 +38,23 @@ struct Mark {
     id: NodeId,
     #[serde(rename = "Expired", default)]
     expired: bool,
+    #[serde(rename = "MachineAuthorized")]
+    machine_authorized: Option<bool>,
 }
 
 impl Marks<'_> {
+    // A missing Node leaves the existing self record unchanged. When
+    // control replaces it, Go's tailcfg.Node omits MachineAuthorized
+    // for false. Only explicit approval on that replacement suffices.
+    // Peer records cannot speak for the local machine.
+    fn machine_denied(&self) -> bool {
+        self.keep_alive != Some(true)
+            && self
+                .node
+                .as_ref()
+                .is_some_and(|node| node.machine_authorized != Some(true))
+    }
+
     fn apply(self, update: &mut StateUpdate, expired: &mut HashSet<NodeId>) {
         // tailcfg.MapResponse allows ping and browser requests on
         // keepalives, but never changes map state or expiry history.
@@ -47,7 +66,6 @@ impl Marks<'_> {
             update.dial_plan = None;
             return;
         }
-        // A self record is always a full record. Peer patches cannot change it.
         if self.node.is_some_and(|m| m.expired)
             && let Some(local) = &mut update.node
         {
@@ -115,9 +133,10 @@ impl Marks<'_> {
     }
 }
 
-/// Pair each update with its exact wire bytes. A short read or a failure
-/// of either decoder ends the stream before publishing that update.
-pub(super) fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
+/// Pair each update with its exact wire bytes. Never publish a partial frame.
+pub(super) fn map_stream(
+    reader: impl AsyncRead + Unpin,
+) -> impl Stream<Item = Result<StateUpdate, MachineDenied>> {
     let state = (reader, HashSet::new());
     stream::unfold(state, async |(mut reader, mut expired)| {
         let len = reader.read_u32_le().await.ok()?;
@@ -138,11 +157,16 @@ pub(super) fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = S
             return None;
         }
         let marks: Marks = serde_json::from_slice(&frame[4..]).ok()?;
-        let mut update = std::pin::pin!(ts_control::client::map_stream(&frame[..]))
+        // Discard the whole frame on denial. Even a decoding failure
+        // elsewhere in it cannot turn a known refusal into an outage.
+        if marks.machine_denied() {
+            return Some((Err(MachineDenied), (reader, expired)));
+        }
+        let mut state = std::pin::pin!(ts_control::client::map_stream(&frame[..]))
             .next()
             .await?;
-        marks.apply(&mut update, &mut expired);
-        Some((update, (reader, expired)))
+        marks.apply(&mut state, &mut expired);
+        Some((Ok(state), (reader, expired)))
     })
 }
 
@@ -157,10 +181,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_self_replacement_changes_machine_approval() {
+        let mut bytes = frame(r#"{"Node":{"ID":1,"MachineAuthorized":true}}"#);
+        bytes.extend(frame(
+            r#"{"PeersChanged":[{"ID":2,"MachineAuthorized":false}]}"#,
+        ));
+        bytes.extend(frame(r#"{"KeepAlive":true,"Node":{"ID":1}}"#));
+        bytes.extend(frame(r#"{"Node":null}"#));
+        bytes.extend(frame(r#"{"Node":{"ID":1,"MachineAuthorized":false}}"#));
+        bytes.extend(frame(
+            r#"{"Node":{"ID":1,"KeyExpiry":"2099-01-01T00:00:00Z"}}"#,
+        ));
+
+        let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+        let first = updates.next().await.unwrap().unwrap();
+        assert_eq!(first.node.unwrap().node_key_expiry, None);
+        for _ in 0..3 {
+            let delta = updates.next().await.unwrap().unwrap();
+            assert!(delta.node.is_none());
+        }
+        // Machine approval and the key deadline are separate decisions.
+        for _ in 0..2 {
+            assert!(matches!(updates.next().await, Some(Err(MachineDenied))));
+        }
+        assert!(updates.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unapproved_node_with_an_undecodable_map_can_only_withdraw() {
+        for bytes in [
+            frame(r#"{"Node":{"ID":1,"MachineAuthorized":null},"Peers":[{"ID":7}]}"#),
+            frame(r#"{"Node":{"ID":1},"Peers":[{"ID":7,"KeyExpiry":"invalid"}]}"#),
+        ] {
+            let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+            assert!(matches!(updates.next().await, Some(Err(MachineDenied))));
+            assert!(updates.next().await.is_none());
+        }
+    }
+
+    fn approved_updates(bytes: &[u8]) -> impl Stream<Item = StateUpdate> {
+        map_stream(bytes).map(|frame| frame.expect("unexpected machine denial"))
+    }
+
+    #[tokio::test]
     async fn explicit_expiry_survives_both_map_shapes() {
         let mut bytes = frame(
             r#"{
-            "Node":{"ID":1,"Expired":true},
+            "Node":{"ID":1,"MachineAuthorized":true,"Expired":true},
             "Peers":[{"ID":2,"Expired":true,"KeyExpiry":"2099-01-01T00:00:00Z"},{"ID":3}],
             "PeersChanged":[{"ID":3,"Expired":true}]
         }"#,
@@ -174,7 +241,7 @@ mod tests {
             ]
         }"#,
         ));
-        let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+        let mut updates = std::pin::pin!(approved_updates(&bytes));
         let first = updates.next().await.unwrap();
         let expired = Some(Timestamp::UNIX_EPOCH);
         assert_eq!(first.node.unwrap().node_key_expiry, expired);
@@ -207,7 +274,7 @@ mod tests {
         bytes.extend(frame(&format!(
             r#"{{"PeersChangedPatch":{changes},"OnlineChange":{{"8":true}}}}"#
         )));
-        let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+        let mut updates = std::pin::pin!(approved_updates(&bytes));
         let Some(PeerUpdate::Full(full)) = updates.next().await.unwrap().peer_update else {
             panic!()
         };
@@ -244,7 +311,7 @@ mod tests {
                 ]
             }"#,
         ));
-        let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+        let mut updates = std::pin::pin!(approved_updates(&bytes));
         drop(updates.next().await.unwrap());
         let Some(PeerUpdate::Full(peers)) = updates.next().await.unwrap().peer_update else {
             panic!()
@@ -269,7 +336,7 @@ mod tests {
         bytes.extend(frame(deadline));
         bytes.extend(frame(r#"{"PeersChanged":[{"ID":7,"Expired":false}]}"#));
         bytes.extend(frame(deadline));
-        let mut updates = std::pin::pin!(map_stream(&bytes[..]));
+        let mut updates = std::pin::pin!(approved_updates(&bytes));
         drop(updates.next().await.unwrap());
         drop(updates.next().await.unwrap());
         let Some(PeerUpdate::Delta { patch, .. }) = updates.next().await.unwrap().peer_update
@@ -295,6 +362,7 @@ mod tests {
         for bytes in [
             truncated,
             (MAX_FRAME + 1).to_le_bytes().to_vec(),
+            frame(r#"{"Node":{"MachineAuthorized":false}}"#),
             frame(r#"{"Peers":[{"ID":1,"Expired":"true"}]}"#),
             frame(r#"{"Peers":[{"ID":1,"KeyExpiry":"invalid"}]}"#),
         ] {

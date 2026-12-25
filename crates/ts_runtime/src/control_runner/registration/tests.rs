@@ -280,7 +280,7 @@ async fn map_refusal_differs_from_an_outage() {
 }
 
 fn local_frame(key: ts_keys::NodePublicKey, last: u8) -> Vec<u8> {
-    let node = json!({"ID":2, "StableID":"n2", "Key":key.to_string(),
+    let node = json!({"ID":2, "StableID":"n2", "Key":key.to_string(), "MachineAuthorized":true,
         "Addresses":[format!("100.64.0.{last}/32"),"fd7a:115c:a1e0::2/128"]});
     let body = serde_json::to_vec(&json!({"Node":node, "Peers":[]})).unwrap();
     let mut frame = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
@@ -290,8 +290,18 @@ fn local_frame(key: ts_keys::NodePublicKey, last: u8) -> Vec<u8> {
 
 #[tokio::test]
 async fn removal_on_an_endpoint_update_stops_the_active_reader() {
+    exercise_removal(false).await;
+}
+
+#[tokio::test]
+async fn terminal_refusal_resolves_peer_lookups() {
+    exercise_removal(true).await;
+}
+
+async fn exercise_removal(check_lookups: bool) {
     use super::super::{
-        AuthResponse, AuthUrl, ControlRunner, Followup, Ipv4, MapEvent, RegisterResult, map_updates,
+        AuthResponse, AuthUrl, ControlRunner, EndpointResult, Followup, Ipv4, MapEvent,
+        RegisterResult, map_updates,
     };
     use crate::{Env, PeerTracker, Spawn, direct::NewEndpoints};
     use futures::{StreamExt, stream};
@@ -341,9 +351,10 @@ async fn removal_on_an_endpoint_update_stops_the_active_reader() {
     });
     let (core, _disco, _stun, _peers) =
         ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+    let tracker = PeerTracker::spawn((env.clone(), Arc::new(core), 5.into()));
     let runner = ControlRunner::spawn(Params {
         connection: Some(ts_http_util::http2::connect(a).await.unwrap()),
-        tracker: PeerTracker::spawn((env.clone(), Arc::new(core), 5.into())),
+        tracker: tracker.clone(),
         config: ts_control::Config {
             server_url: "https://invalid.invalid/".parse().unwrap(),
             ..Default::default()
@@ -363,6 +374,13 @@ async fn removal_on_an_endpoint_update_stops_the_active_reader() {
         let frame = old_stream.next().await.unwrap();
         runner.ask(MapEvent::Next(frame.clone())).await.unwrap();
         runner.ask(MapEvent::Finished(old.clone())).await.unwrap();
+        runner
+            .ask(EndpointResult {
+                session: old.clone(),
+                result: Err(Failure::Rejected),
+            })
+            .await
+            .unwrap();
         let stale = RegisterResult {
             session: old,
             result: Err(Failure::Pending(
@@ -384,13 +402,284 @@ async fn removal_on_an_endpoint_update_stops_the_active_reader() {
             .ask(NewEndpoints(Arc::from([endpoint])))
             .await
             .unwrap();
+        // NewEndpoints acknowledges scheduling. Closure of the live
+        // stream confirms that the runner has processed the HTTP 404.
+        assert!(closed.await.is_err());
         runner.ask(MapEvent::Next(frame)).await.unwrap();
         assert_eq!(
             runner.ask(AuthUrl).await.unwrap(),
             AuthResponse::KeyRejected
         );
         assert_eq!(runner.ask(Ipv4).await.unwrap(), None);
-        assert!(closed.await.is_err());
+        if check_lookups {
+            use crate::peer_tracker::{PeerByAcceptedRoute, PeerByName, PeerByTailnetIp};
+
+            // The runner stays rejected and its reader is gone. There is no
+            // next map to complete requests waiting for an initial snapshot.
+            let addr = "100.64.0.1".parse().unwrap();
+            let delay = Duration::from_secs(1);
+            let (name, ip, route) = tokio::join!(
+                tokio::time::timeout(
+                    delay,
+                    tracker.ask(PeerByName {
+                        name: "a.example".into()
+                    })
+                ),
+                tokio::time::timeout(delay, tracker.ask(PeerByTailnetIp { ip: addr })),
+                tokio::time::timeout(delay, tracker.ask(PeerByAcceptedRoute { ip: addr })),
+            );
+            assert_eq!(
+                (name.is_err(), ip.is_err(), route.is_err()),
+                (false, false, false),
+                "lookups timed out after terminal refusal (name, IP, route)"
+            );
+            assert!(name.unwrap().unwrap().is_none());
+            assert!(ip.unwrap().unwrap().is_none());
+            assert!(route.unwrap().unwrap().is_empty());
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn endpoint_post_does_not_block_streamed_peer_removal() {
+    exercise_stream(Change::RemovePeer).await;
+}
+
+#[tokio::test]
+async fn loss_of_approval_cancels_endpoint_updates() {
+    exercise_stream(Change::DenyDuringPost).await;
+}
+
+#[tokio::test]
+async fn loss_of_approval_cancels_ping_and_pending_endpoint_update() {
+    exercise_stream(Change::DenyDuringPing).await;
+}
+
+#[tokio::test]
+async fn endpoint_refusal_takes_precedence_over_newer_endpoints() {
+    exercise_stream(Change::RejectPost).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_timeout_keeps_the_stream_and_flushes_latest_endpoints() {
+    exercise_stream(Change::Timeout).await;
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    RemovePeer,
+    DenyDuringPost,
+    DenyDuringPing,
+    RejectPost,
+    Timeout,
+}
+
+async fn exercise_stream(change: Change) {
+    use super::super::{AuthResponse, AuthUrl, ControlRunner, Ipv4};
+    use crate::peer_tracker::PeerState;
+    use crate::{Env, PeerTracker, Spawn, direct::NewEndpoints, peer_tracker::PeerByName};
+    use futures::{StreamExt, stream};
+    use http_body_util::{Full, StreamBody};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::{Notify, mpsc, oneshot};
+    use ts_control::{Endpoint, EndpointType};
+
+    // Observe the committed deletion independently of the stalled HTTP/2 stream.
+    #[derive(kameo::Actor)]
+    struct Deletion(Arc<Notify>);
+
+    impl kameo::message::Message<Arc<PeerState>> for Deletion {
+        type Reply = ();
+
+        async fn handle(
+            &mut self,
+            state: Arc<PeerState>,
+            _: &mut kameo::message::Context<Self, ()>,
+        ) {
+            if !state.deletions.is_empty() {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    fn data(v: serde_json::Value) -> Result<hyper::body::Frame<bytes::Bytes>, Infallible> {
+        let body = serde_json::to_vec(&v).unwrap();
+        let mut frame = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
+        frame.extend(body);
+        Ok(hyper::body::Frame::data(frame.into()))
+    }
+    let env = Env::new(ts_keys::NodeState::generate());
+    let node = env.keys.node_keys.public;
+    let remote = ts_keys::NodeKeyPair::random().public;
+    let deleted = Arc::new(Notify::new());
+    let watcher = Deletion::spawn(Deletion(deleted.clone()));
+    env.subscribe::<Arc<PeerState>>(&watcher).await.unwrap();
+    let (a, b) = tokio::io::duplex(8192);
+    // Give the test control over each outstanding HTTP response. Dropping
+    // the server-side receiver also makes request cancellation observable.
+    let (posts, mut replies) = mpsc::channel(3);
+    let remove = Arc::new(Notify::new());
+    let server = tokio::spawn({
+        let remove = remove.clone();
+        async move {
+            let service = service_fn(move |req: Request<Incoming>| {
+                let (posts, remove) = (posts.clone(), remove.clone());
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let body = body.collect().await.unwrap().to_bytes();
+                    let request = if parts.uri.path() == "/ping" {
+                        assert!(body.starts_with(b"HTTP/1.1 200"));
+                        json!({})
+                    } else {
+                        serde_json::from_slice(&body).unwrap()
+                    };
+                    let response = if parts.uri.path() == "/machine/register" {
+                        Response::new(
+                            Full::new(bytes::Bytes::from(reply(true, false, "", "")))
+                                .boxed_unsync(),
+                        )
+                    } else if request["Stream"] == true {
+                        let mut initial = json!({"Node":{"ID":2,"StableID":"n2","Key":node.to_string(),"MachineAuthorized":true,
+                            "Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"]},
+                            "Peers":[{"ID":7,"Key":remote.to_string(),"StableID":"n7","Name":"a.example.",
+                                       "Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"AllowedIPs":["100.64.0.1/32"]}]});
+                        if matches!(change, Change::DenyDuringPing) {
+                            // Base64 for GET /echo HTTP/1.1 followed by a blank line.
+                            initial["PingRequest"] = json!({
+                                "URL":"https://invalid.invalid/ping","URLIsNoise":true,
+                                "Types":"c2n","Payload":"R0VUIC9lY2hvIEhUVFAvMS4xDQoNCg=="
+                            });
+                        }
+                        let next = match change {
+                            Change::RemovePeer | Change::RejectPost | Change::Timeout => {
+                                json!({"PeersRemoved":[7]})
+                            }
+                            Change::DenyDuringPost | Change::DenyDuringPing => {
+                                let mut replacement = initial["Node"].clone();
+                                replacement
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("MachineAuthorized");
+                                json!({"Node":replacement})
+                            }
+                        };
+                        let updates = stream::once(async move { data(initial) })
+                            .chain(stream::once(async move {
+                                remove.notified().await;
+                                data(next)
+                            }))
+                            .chain(stream::pending());
+                        Response::new(StreamBody::new(updates).boxed_unsync())
+                    } else {
+                        let (release, status) = oneshot::channel::<StatusCode>();
+                        posts
+                            .send((request["Endpoints"].clone(), release))
+                            .await
+                            .unwrap();
+                        Response::builder()
+                            .status(status.await.unwrap())
+                            .body(Full::new(bytes::Bytes::new()).boxed_unsync())
+                            .unwrap()
+                    };
+                    Ok::<_, Infallible>(response)
+                }
+            });
+            let _result = Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(b), service)
+                .await;
+        }
+    });
+    let (core, _disco, _stun, _peers) =
+        ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+    let tracker = PeerTracker::spawn((env.clone(), Arc::new(core), 5.into()));
+    let runner = ControlRunner::spawn(Params {
+        connection: Some(ts_http_util::http2::connect(a).await.unwrap()),
+        tracker: tracker.clone(),
+        config: ts_control::Config {
+            server_url: "https://invalid.invalid/".parse().unwrap(),
+            ..Default::default()
+        },
+        auth_key: None,
+        env,
+    });
+    let deadline = if matches!(change, Change::Timeout) {
+        super::super::REQUEST_TIMEOUT + Duration::from_secs(5)
+    } else {
+        Duration::from_secs(5)
+    };
+    tokio::time::timeout(deadline, async {
+        assert_eq!(runner.ask(AuthUrl).await.unwrap(), AuthResponse::Authorized);
+        assert!(runner.ask(Ipv4).await.unwrap().is_some());
+        let query = || PeerByName {
+            name: "a.example".into(),
+        };
+        assert!(tracker.ask(query()).await.unwrap().is_some());
+        let endpoints = |port| {
+            NewEndpoints(Arc::from([Endpoint {
+                endpoint: ([127, 0, 0, 1], port).into(),
+                ty: EndpointType::Local,
+            }]))
+        };
+        // ts_http_util serializes requests until response headers arrive.
+        // Hold the ping or the endpoint POST, never wait for both of them.
+        let mut reply = if matches!(change, Change::DenyDuringPing) {
+            let (first, reply) = replies.recv().await.unwrap();
+            assert!(first.is_null());
+            runner.ask(endpoints(4242)).await.unwrap();
+            reply
+        } else {
+            runner.tell(endpoints(4242)).await.unwrap();
+            let (first, reply) = replies.recv().await.unwrap();
+            assert_eq!(first, json!(["127.0.0.1:4242"]));
+            reply
+        };
+        runner.ask(endpoints(4243)).await.unwrap();
+        runner.ask(endpoints(4244)).await.unwrap();
+
+        if matches!(change, Change::RejectPost) {
+            // No streamed deletion. The in-flight POST alone must retire
+            // the map, even though a newer address is waiting to be sent.
+            reply.send(StatusCode::NOT_FOUND).unwrap();
+            deleted.notified().await;
+            assert_eq!(
+                runner.ask(AuthUrl).await.unwrap(),
+                AuthResponse::KeyRejected
+            );
+            assert!(tracker.ask(query()).await.unwrap().is_none());
+            assert!(replies.try_recv().is_err());
+            return;
+        }
+
+        // Both the packet commit and the lookup must finish before the
+        // server answers any outstanding request. No scheduling sleeps.
+        remove.notify_one();
+        deleted.notified().await;
+        assert!(tracker.ask(query()).await.unwrap().is_none());
+        if matches!(change, Change::DenyDuringPost | Change::DenyDuringPing) {
+            assert_eq!(
+                runner.ask(AuthUrl).await.unwrap(),
+                AuthResponse::KeyRejected
+            );
+            assert!(runner.ask(Ipv4).await.unwrap().is_none());
+            reply.closed().await;
+            assert!(replies.try_recv().is_err());
+        } else {
+            // Only the newest snapshot follows a temporary POST failure.
+            if matches!(change, Change::Timeout) {
+                tokio::time::advance(super::super::REQUEST_TIMEOUT).await;
+                reply.closed().await;
+            } else {
+                reply.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+            }
+            let (last, finish) = replies.recv().await.unwrap();
+            assert_eq!(last, json!(["127.0.0.1:4244"]));
+            assert_eq!(runner.ask(AuthUrl).await.unwrap(), AuthResponse::Authorized);
+            assert!(runner.ask(Ipv4).await.unwrap().is_some());
+            finish.send(StatusCode::OK).unwrap();
+        }
     })
     .await
     .unwrap();

@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Require `etherparse` 0.19.2 or later in the 0.19 series for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
 
+- Keep enrollment credentials out of registration diagnostics. Require unambiguous authorization and withdraw old packet authority before reporting a denial or a pending login.
+- Treat a missing node on the map endpoint as removal. Ignore messages from previous control connections across actor restarts. Withdraw packet authority without forcibly closing application sockets.
 - Reject inbound inner IP fragments before packet filtering and require a parsed destination port for TCP and UDP.
 - Apply ordered peer patches after full records. Keep explicit expiry across changes to the deadline until control supplies a fresh node record.
 - Reserve local and tailnet addresses against covering routes. Ignore unselected exit routes and deny ambiguous owners of the same prefix.

@@ -94,8 +94,8 @@
 //!   DERP servers in different regions.
 //! - [ts_netstack_smoltcp](https://docs.rs/ts_netstack_smoltcp): a [smoltcp](https://docs.rs/smoltcp)-based
 //!   network stack that processes Layer 3+ packets to/from the overlay network.
-//! - [ts_control](https://docs.rs/ts_control): control plane client that handles registration,
-//!   authorization/authentication, configuration, and streaming updates.
+//! - [ts_control](https://docs.rs/ts_control): control dialer, authenticated transport and map decoder.
+//!   The runtime submits registration and map requests and applies access decisions.
 //! - [iq-ts-dataplane](https://docs.rs/iq-ts-dataplane): wires all the individual data plane functions together,
 //!   flowing inbound and outbound packets through the components in the correct order.
 //! - [iq-ts-tunnel](https://docs.rs/iq-ts-tunnel) adapts iq-sanstun to the SDK data plane.
@@ -177,6 +177,7 @@ pub enum AuthState {
 
     /// The node has contacted the control server but was not authorized to register. The user
     /// should visit the contained URL in a browser to interactively authorize the machine.
+    /// Treat this URL as sensitive. Do not include it in logs.
     ///
     /// Authorization failure occurs when the control server doesn't recognize the node's keys
     /// and no valid auth token was provided. This can happen in a previously-working configuration
@@ -247,8 +248,10 @@ impl Device {
     /// If the node is not authorized, the returned [`AuthState::NotAuthorized`] contains a URL the
     /// user can visit in the browser to interactively authorize the node.
     ///
-    /// The future waits until the control server has been successfully contacted before returning,
-    /// i.e. it will remain pending in a network-down scenario.
+    /// Approval waits for control to accept the map stream request. The first
+    /// map can arrive later. A subsequent call can report a new decision.
+    /// On denial, the peer tracker withdraws the old map before this method
+    /// reports [`Error::AuthKeyRejected`]. Transport failures trigger reconnects.
     pub async fn is_authorized(&self) -> Result<AuthState, Error> {
         self.runtime()?
             .ask(ts_runtime::control_runner::AuthUrl)
@@ -263,7 +266,7 @@ impl Device {
             .ask(ts_runtime::Ipv4)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Get this [`Device`]'s IPv6 tailnet address.
@@ -272,7 +275,7 @@ impl Device {
             .ask(ts_runtime::Ipv6)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
@@ -316,7 +319,7 @@ impl Device {
             .ask(ts_runtime::SelfNode)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::AuthKeyRejected)
     }
 
     /// Look up a peer by name.

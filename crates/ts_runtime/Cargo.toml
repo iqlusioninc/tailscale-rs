@@ -17,6 +17,8 @@ ignored = ["tokio-test"]
 # Our crates.
 ts_bart.workspace = true
 ts_bart_packetfilter.workspace = true
+ts_capabilityversion.workspace = true
+ts_http_util.workspace = true
 ts_control.workspace = true
 ts_control_serde.workspace = true
 ts_dataplane.workspace = true
@@ -58,6 +60,11 @@ itertools.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+log = "0.4"
+tracing = { workspace = true, features = ["log-always"] }
 itertools.workspace = true
 tokio-test = "0.4"
 

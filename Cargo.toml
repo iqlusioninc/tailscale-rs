@@ -43,6 +43,8 @@ ts_runtime = { package = "iq-ts-runtime", path = "crates/ts_runtime", version = 
 ts_bart = { version = "=0.8.1" }
 ts_bart_packetfilter = { version = "=0.8.1" }
 
+ts_capabilityversion = { version = "=0.8.1", features = ["serde"] }
+ts_http_util = { version = "=0.8.1" }
 ts_control = { version = "=0.8.1" }
 ts_control_serde = { version = "=0.8.1" }
 

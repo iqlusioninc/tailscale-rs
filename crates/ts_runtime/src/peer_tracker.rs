@@ -19,7 +19,7 @@ use ts_control::Node;
 use ts_dataplane::{NetworkMap, async_tokio::DataPlane};
 use ts_transport::{OverlayTransportId, PeerId};
 
-use crate::{Error, control_runner::MapUpdate, env::Env, kv};
+use crate::{Error, control_runner::MapUpdate, env::Env, kv, netstack_actor::LocalAddresses};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
@@ -87,10 +87,7 @@ impl kameo::Actor for PeerTracker {
         (env, dataplane, transport): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
-        env.subscribe::<Arc<MapUpdate>>(&slf).await?;
-        env.register(None, &slf).await?;
-
-        Ok(Self {
+        let tracker = Self {
             dataplane,
             transport,
             session: None,
@@ -100,7 +97,17 @@ impl kameo::Actor for PeerTracker {
             pending_requests: Default::default(),
             seen_state_update: false,
             env,
-        })
+        };
+        // The packet core outlives a supervised tracker. A replacement
+        // has lost the base for deltas, so it cannot keep the old map.
+        // An ordinary control reconnect does not restart the tracker.
+        tracker
+            .dataplane
+            .update(|core| core.install(tracker.empty_map()))
+            .await;
+        tracker.env.publish(LocalAddresses(None)).await?;
+        tracker.env.register(None, &slf).await?;
+        Ok(tracker)
     }
 }
 
@@ -219,13 +226,25 @@ pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
 }
 
-impl Message<Arc<MapUpdate>> for PeerTracker {
-    type Reply = ();
+pub(crate) enum MapCommand {
+    Apply(Arc<MapUpdate>),
+    Withdraw,
+}
 
-    async fn handle(&mut self, update: Arc<MapUpdate>, ctx: &mut Context<Self, Self::Reply>) {
-        let msg = &update.state;
-        if msg.peer_update.is_none() && msg.node.is_none() && msg.packetfilter.is_none() {
-            return;
+impl Message<MapCommand> for PeerTracker {
+    type Reply = Result<(), ()>;
+
+    async fn handle(
+        &mut self,
+        command: MapCommand,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        if let MapCommand::Apply(update) = &command
+            && update.state.peer_update.is_none()
+            && update.state.node.is_none()
+            && update.state.packetfilter.is_none()
+        {
+            return Ok(());
         }
 
         // This is the single writer for overlay authority. Each message
@@ -234,6 +253,18 @@ impl Message<Arc<MapUpdate>> for PeerTracker {
         let dataplane = self.dataplane.clone();
         let changes = dataplane
             .update(|core| {
+                let MapCommand::Apply(update) = &command else {
+                    // A refusal is not an initial map. New lookups must wait
+                    // for an actual map if interactive registration succeeds.
+                    self.reset(None);
+                    self.seen_state_update = false;
+                    core.install(self.empty_map());
+                    return self
+                        .update_peers(&ts_control::PeerUpdate::Full(Vec::new()), true)
+                        .map(Some)
+                        .ok_or(());
+                };
+                let msg = &update.state;
                 // ControlRunner can reconnect while this actor stays alive.
                 // A fresh stream starts empty. Never combine its peer map
                 // with a local identity or named rules from a prior stream.
@@ -242,10 +273,7 @@ impl Message<Arc<MapUpdate>> for PeerTracker {
                     .as_ref()
                     .is_none_or(|old| !Arc::ptr_eq(old, &update.session));
                 if fresh {
-                    self.session = Some(update.session.clone());
-                    self.local = None;
-                    self.filter = Default::default();
-                    self.installed_filter = Arc::new(ts_packetfilter::DropAllFilter);
+                    self.reset(Some(update.session.clone()));
                 }
 
                 let empty = ts_control::PeerUpdate::Full(Vec::new());
@@ -256,12 +284,7 @@ impl Message<Arc<MapUpdate>> for PeerTracker {
                         None => {
                             // A rejected delta leaves no trustworthy base for
                             // the next partial update. Withdraw and stop.
-                            core.install(NetworkMap::new(
-                                [],
-                                self.transport,
-                                None,
-                                Arc::new(ts_packetfilter::DropAllFilter),
-                            ));
+                            core.install(self.empty_map());
                             return Err(());
                         }
                     },
@@ -288,12 +311,7 @@ impl Message<Arc<MapUpdate>> for PeerTracker {
                     core.install(next);
                 } else if fresh {
                     // A partial first frame must withdraw the old map too.
-                    core.install(NetworkMap::new(
-                        [],
-                        self.transport,
-                        None,
-                        Arc::new(ts_packetfilter::DropAllFilter),
-                    ));
+                    core.install(self.empty_map());
                 }
                 Ok(changes)
             })
@@ -301,18 +319,51 @@ impl Message<Arc<MapUpdate>> for PeerTracker {
 
         let Ok(changes) = changes else {
             ctx.stop();
-            return;
+            return Err(());
         };
+        // The same writer publishes the local addresses after the packet
+        // commit. A partial first frame can also clear the previous node.
+        if self.local.is_none()
+            || matches!(&command, MapCommand::Apply(update) if update.state.node.is_some())
+        {
+            let addresses = self.local.as_ref().map(|node| {
+                let addr = &node.tailnet_address;
+                [addr.ipv4.addr().into(), addr.ipv6.addr().into()]
+            });
+            self.env
+                .publish(LocalAddresses(addresses))
+                .await
+                .map_err(|_| ())?;
+        }
         if let Some(state) = changes {
-            self.service_pending_requests();
+            if matches!(command, MapCommand::Apply(_)) {
+                self.service_pending_requests();
+            }
             if let Err(e) = self.env.publish(Arc::new(state)).await {
                 tracing::error!(error = %e, "publishing peer state update");
             }
         }
+        Ok(())
     }
 }
 
 impl PeerTracker {
+    fn reset(&mut self, session: Option<Arc<()>>) {
+        self.session = session;
+        self.local = None;
+        self.filter = Default::default();
+        self.installed_filter = Arc::new(ts_packetfilter::DropAllFilter);
+    }
+
+    fn empty_map(&self) -> NetworkMap {
+        NetworkMap::new(
+            [],
+            self.transport,
+            None,
+            Arc::new(ts_packetfilter::DropAllFilter),
+        )
+    }
+
     fn update_peers(&self, peer_update: &ts_control::PeerUpdate, fresh: bool) -> Option<PeerState> {
         let mut upserts = HashSet::new();
         let mut deletions = HashSet::default();

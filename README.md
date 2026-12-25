@@ -103,6 +103,36 @@ backlog. Withdrawing an address drops affected packets even if the address
 returns before the handshake completes. The SDK checks queued packets again
 just before encryption.
 
+The runtime uses the upstream dialer, authenticated HTTP/2 connection, and
+request types. It submits `machine/register` and `machine/map` directly to
+keep keys, responses, and login URLs out of registration diagnostics.
+Applications must also keep interactive login URLs out of their logs.
+
+The runtime reads the status fields of Go's `tailcfg.RegisterResponse`
+independently of user profiles. It requires affirmative machine approval,
+no error, no expired key, and no outstanding login. It rejects requests to
+re-sign a node key, which this SDK does not implement. Registration replies
+are limited to 1 MiB. Approval also requires HTTP 200 on the map stream.
+The first usable map may arrive later.
+
+Control can withdraw authority through either endpoint with HTTP 401 or
+403. On `machine/map`, HTTP 404 also signals a removed node. This applies
+to endpoint updates as well as streaming requests. A denial, malformed
+registration success, or request for login withdraws the previous map
+before the caller learns the result. A transport outage, rate limit, or
+server outage leaves the last map subject to its existing deadlines.
+
+Each control actor tags its registration results and stream events so a
+replacement ignores old messages. The peer tracker acknowledges each
+packet policy change. Only the tracker installs maps. It starts empty
+after a restart. The retained bus carries addresses for the netstack
+and cannot replay a grant.
+
+Withdrawal removes WireGuard peers and invalidates pending overlay sends.
+It cannot recall packets already handed off, erase data buffered in a
+socket, or close application sessions. Applications that require session
+termination on revocation must enforce that separately.
+
 The upstream `ts_control` 0.8.1 client omits the separate `Expired` flag
 and can lose sparse changes for the same node. The runtime reads the flags
 and ordered `PeersChangedPatch` records alongside the upstream decoder.

@@ -12,11 +12,14 @@ use tokio::sync::Mutex;
 use ts_dataplane::async_tokio::{OverlayTx, Rx, ToOverlay};
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, control_runner::MapUpdate, env::Env, task::Task};
+use crate::{Error, env::Env, task::Task};
 
 mod device;
 #[cfg(test)]
 mod roundtrip;
+
+#[derive(Clone)]
+pub(crate) struct LocalAddresses(pub(crate) Option<[std::net::IpAddr; 2]>);
 
 pub struct NetstackActor {
     channel: Channel,
@@ -36,7 +39,7 @@ impl kameo::Actor for NetstackActor {
         (env, config, id, netstack_up, netstack_down): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
-        env.subscribe::<Arc<MapUpdate>>(&slf).await?;
+        env.subscribe::<LocalAddresses>(&slf).await?;
 
         // The supervised task owns the receiver until cancellation. Its
         // replacement can then take over the same channel on restart.
@@ -79,24 +82,11 @@ impl Message<GetChannel> for NetstackActor {
     }
 }
 
-impl Message<Arc<MapUpdate>> for NetstackActor {
+impl Message<LocalAddresses> for NetstackActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: Arc<MapUpdate>, _ctx: &mut Context<Self, Self::Reply>) {
-        let Some(self_node) = &msg.state.node else {
-            return;
-        };
-
-        tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address);
-
-        if let Err(e) = self
-            .channel
-            .set_ips([
-                self_node.tailnet_address.ipv4.addr().into(),
-                self_node.tailnet_address.ipv6.addr().into(),
-            ])
-            .await
-        {
+    async fn handle(&mut self, msg: LocalAddresses, _ctx: &mut Context<Self, Self::Reply>) {
+        if let Err(e) = self.channel.set_ips(msg.0.into_iter().flatten()).await {
             tracing::error!(error = %e, "setting netstack ips");
         }
     }

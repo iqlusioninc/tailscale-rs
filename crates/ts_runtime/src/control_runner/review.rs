@@ -34,6 +34,9 @@ fn packet(src: u8, port: u16) -> PacketMut {
 
 enum Change {
     None,
+    Reconnect(super::Failure),
+    Established(super::Failure),
+    Reauthorize,
     Expire,
     RotateThenOnline,
     ExpireThenOnline,
@@ -72,6 +75,9 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
     let online = json!({"NodeID":7,"Online":true});
     let mut port = 2022;
     let mut split = 0;
+    let reauthorize = matches!(change, Change::Reauthorize);
+    let mut reconnect = None;
+    let mut established = None;
     match change {
         Change::Session {
             named,
@@ -99,6 +105,13 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             updates.push(next);
         }
         Change::None => {}
+        Change::Reconnect(result) => reconnect = Some(result),
+        Change::Established(result) => established = Some(result),
+        Change::Reauthorize => {
+            reconnect = Some(super::Failure::Pending(
+                "https://invalid.invalid/login".parse().unwrap(),
+            ))
+        }
         Change::Expire => updates.push(json!({"PeersChangedPatch":[expired]})),
         Change::RotateThenOnline => updates.push(json!({"PeersChangedPatch":[
             {"NodeID":7,"Key":NodeKeyPair::random().public.to_string()},online]})),
@@ -130,9 +143,12 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             bytes.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
             bytes.extend(frame);
         }
-        let mut stream = std::pin::pin!(super::map_updates(&bytes[..]));
+        let mut stream = std::pin::pin!(super::map_updates(Arc::new(()), &bytes[..]));
         for _ in frames {
-            tracker.ask(stream.next().await.unwrap()).await.unwrap();
+            tracker
+                .ask(super::MapCommand::Apply(stream.next().await.unwrap()))
+                .await
+                .unwrap();
         }
         assert!(stream.next().await.is_none());
         // If the peer disappeared, still try the previous path.
@@ -143,8 +159,46 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             id = Some(*peer_id);
         }
     }
-    let id = id.expect("first map includes the peer");
+    let mut id = id.expect("first map includes the peer");
 
+    if let Some(failure) = reconnect {
+        use super::{Failure, RegState};
+        let offline = matches!(failure, Failure::Unavailable);
+        let interactive = matches!(failure, Failure::Pending(_));
+        let mut state = RegState::NotRegistered {
+            pending_auth_requests: Vec::new(),
+        };
+        state.refusal(&tracker, failure).await.unwrap();
+        assert_eq!(matches!(state, RegState::NotRegistered { .. }), offline);
+        assert_eq!(matches!(state, RegState::AuthRequired(_)), interactive);
+        // No sleep or bus flush between the decision and the check.
+        assert_eq!(
+            env.kv_store()
+                .begin_ro_transaction(crate::peer_tracker::KV_OWNER)
+                .Peers
+                .get(&id)
+                .is_some(),
+            offline
+        );
+    }
+
+    if reauthorize {
+        // A complete map in the next session can authorize the node again.
+        let frame = serde_json::to_vec(&updates[0]).unwrap();
+        let mut wire = u32::try_from(frame.len()).unwrap().to_le_bytes().to_vec();
+        wire.extend(frame);
+        let mut stream = std::pin::pin!(super::map_updates(Arc::new(()), &wire[..]));
+        tracker
+            .ask(super::MapCommand::Apply(stream.next().await.unwrap()))
+            .await
+            .unwrap();
+        let txn = env
+            .kv_store()
+            .begin_ro_transaction(crate::peer_tracker::KV_OWNER);
+        let new_id = *txn.Peers.into_iter().next().unwrap().0;
+        assert_ne!(id, new_id);
+        id = new_id;
+    }
     // Only the simulated remote controls its source. The receiver uses
     // the real control-plane route and a rule for exactly one source IP.
     let mut a = DataPlane::new(alice.clone());
@@ -189,13 +243,39 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
     let data = a
         .process_inbound(5.into(), &to_b, answer)
         .to_peers
-        .remove(&(5.into(), to_b))
+        .remove(&(5.into(), to_b.clone()))
         .unwrap();
-    let received = dp
+    let mut received = dp
         .inner()
         .await
         .process_inbound(4.into(), &to_a, data)
         .to_local;
+    if let Some(failure) = established {
+        // Prove that data has crossed this session before the decision.
+        // The next packet uses the same tunnel, without a new handshake.
+        assert_eq!(
+            received
+                .values()
+                .flatten()
+                .map(|p| p[15])
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let mut state = super::RegState::NotRegistered {
+            pending_auth_requests: Vec::new(),
+        };
+        state.refusal(&tracker, failure).await.unwrap();
+        let data = a
+            .process_outbound(vec![packet(1, port)])
+            .to_peers
+            .remove(&(5.into(), to_b))
+            .unwrap();
+        received = dp
+            .inner()
+            .await
+            .process_inbound(4.into(), &to_a, data)
+            .to_local;
+    }
     received.into_values().flatten().map(|p| p[15]).collect()
 }
 
@@ -323,6 +403,44 @@ async fn partial_first_map_cannot_reuse_nodes() {
             )
             .await;
             assert!(got.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn registration_refusal_withdraws_the_previous_map() {
+    use super::Failure;
+    for relay in [false, true] {
+        assert_eq!(deliver(false, 1, relay, Change::Reauthorize).await, [1]);
+        for failure in [
+            Failure::Rejected,
+            Failure::Pending("https://invalid.invalid/login".parse().unwrap()),
+        ] {
+            assert!(
+                deliver(false, 1, relay, Change::Reconnect(failure))
+                    .await
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            deliver(false, 1, relay, Change::Reconnect(Failure::Unavailable)).await,
+            [1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn established_tunnel_tracks_the_registration_decision() {
+    use super::Failure;
+    for relay in [false, true] {
+        for failure in [
+            Failure::Rejected,
+            Failure::Pending("https://invalid.invalid/login".parse().unwrap()),
+            Failure::Unavailable,
+        ] {
+            let offline = matches!(failure, Failure::Unavailable);
+            let packets = deliver(false, 1, relay, Change::Established(failure)).await;
+            assert_eq!(packets, if offline { vec![1] } else { vec![] });
         }
     }
 }

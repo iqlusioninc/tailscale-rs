@@ -44,7 +44,7 @@ pub struct Runtime {
 }
 
 /// Configuration for starting a [`Runtime`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// The control configuration to use.
     pub control_config: ts_control::Config,
@@ -52,6 +52,15 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+}
+
+impl core::fmt::Debug for Config {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Config")
+            .field("ephemeral", &self.control_config.ephemeral)
+            .field("has_auth_key", &self.auth_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl kameo::Actor for Runtime {
@@ -102,7 +111,7 @@ impl kameo::Actor for Runtime {
                 .await;
         }
 
-        PeerTracker::supervise(&slf, (env.clone(), dataplane, netstack_id))
+        let tracker = PeerTracker::supervise(&slf, (env.clone(), dataplane, netstack_id))
             .spawn()
             .await;
 
@@ -130,6 +139,9 @@ impl kameo::Actor for Runtime {
         ControlRunner::supervise(
             &slf,
             control_runner::Params {
+                #[cfg(test)]
+                connection: None,
+                tracker,
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),

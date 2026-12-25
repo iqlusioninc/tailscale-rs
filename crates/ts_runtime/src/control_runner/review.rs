@@ -33,6 +33,7 @@ fn packet(src: u8, port: u16) -> PacketMut {
 }
 
 enum Change {
+    SelfApproval(Option<bool>, bool),
     None,
     Reconnect(super::Failure),
     Established(super::Failure),
@@ -66,11 +67,15 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
     }
     let peer = json!({"ID":7,"StableID":"n7","Name":"a.example.","Key":alice.public.to_string(),
         "KeyExpiry":"2099-01-01T00:00:00Z","Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"AllowedIPs":routes});
-    let mut updates = vec![json!({"Node":{"ID":2,"StableID":"n2","Key":bob.to_string(),
+    let mut updates = vec![
+        json!({"Node":{"ID":2,"StableID":"n2","Key":bob.to_string(),"MachineAuthorized":true,
            "Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"]},
         "Peers":[peer],
         "PacketFilter":[{"SrcIPs":[format!("100.64.0.{allowed_src}")],"IPProto":[17],
-            "DstPorts":[{"IP":"100.64.0.2","Ports":{"First":2022,"Last":2022}}]}]})];
+            "DstPorts":[{"IP":"100.64.0.2","Ports":{"First":2022,"Last":2022}}]}]}),
+    ];
+    let mut delay_replacement = false;
+    let mut replacement = None;
     let expired = json!({"NodeID":7,"KeyExpiry":"1970-01-01T00:00:00Z"});
     let online = json!({"NodeID":7,"Online":true});
     let mut port = 2022;
@@ -105,6 +110,16 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             updates.push(next);
         }
         Change::None => {}
+        Change::SelfApproval(approval, after_handshake) => {
+            let mut node = updates[0]["Node"].clone();
+            if let Some(value) = approval {
+                node["MachineAuthorized"] = json!(value);
+            } else {
+                node.as_object_mut().unwrap().remove("MachineAuthorized");
+            }
+            updates.push(json!({"Node": node}));
+            delay_replacement = after_handshake;
+        }
         Change::Reconnect(result) => reconnect = Some(result),
         Change::Established(result) => established = Some(result),
         Change::Reauthorize => {
@@ -144,20 +159,23 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             bytes.extend(frame);
         }
         let mut stream = std::pin::pin!(super::map_updates(Arc::new(()), &bytes[..]));
-        for _ in frames {
-            tracker
-                .ask(super::MapCommand::Apply(stream.next().await.unwrap()))
-                .await
-                .unwrap();
+        for (index, _) in frames.iter().enumerate() {
+            let update = stream.next().await.unwrap();
+            if delay_replacement && index + 1 == frames.len() {
+                replacement = Some(update);
+                continue;
+            }
+            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
+            // Remember the original path even if a later frame on
+            // this same stream removes the peer before the handshake.
+            let txn = env
+                .kv_store()
+                .begin_ro_transaction(crate::peer_tracker::KV_OWNER);
+            if let Some((peer_id, _)) = txn.Peers.into_iter().next() {
+                id = Some(*peer_id);
+            }
         }
         assert!(stream.next().await.is_none());
-        // If the peer disappeared, still try the previous path.
-        let txn = env
-            .kv_store()
-            .begin_ro_transaction(crate::peer_tracker::KV_OWNER);
-        if let Some((peer_id, _)) = txn.Peers.into_iter().next() {
-            id = Some(*peer_id);
-        }
     }
     let mut id = id.expect("first map includes the peer");
 
@@ -250,7 +268,7 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         .await
         .process_inbound(4.into(), &to_a, data)
         .to_local;
-    if let Some(failure) = established {
+    if established.is_some() || replacement.is_some() {
         // Prove that data has crossed this session before the decision.
         // The next packet uses the same tunnel, without a new handshake.
         assert_eq!(
@@ -261,10 +279,14 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
                 .collect::<Vec<_>>(),
             [1]
         );
-        let mut state = super::RegState::NotRegistered {
-            pending_auth_requests: Vec::new(),
-        };
-        state.refusal(&tracker, failure).await.unwrap();
+        if let Some(update) = replacement {
+            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
+        } else if let Some(failure) = established {
+            let mut state = super::RegState::NotRegistered {
+                pending_auth_requests: Vec::new(),
+            };
+            state.refusal(&tracker, failure).await.unwrap();
+        }
         let data = a
             .process_outbound(vec![packet(1, port)])
             .to_peers
@@ -443,4 +465,28 @@ async fn established_tunnel_tracks_the_registration_decision() {
             assert_eq!(packets, if offline { vec![1] } else { vec![] });
         }
     }
+}
+
+#[tokio::test]
+async fn self_replacement_requires_machine_approval() {
+    // The entire self node is present. Go omits MachineAuthorized when false.
+    // A delta without Node is different and must retain the existing approval.
+    let mut failures = Vec::new();
+    for relay in [false, true] {
+        for established in [false, true] {
+            for status in [Some(true), Some(false), None] {
+                let delivered =
+                    deliver(false, 1, relay, Change::SelfApproval(status, established)).await;
+                if status == Some(true) {
+                    assert_eq!(delivered, [1]);
+                } else if !delivered.is_empty() {
+                    failures.push((relay, established, status));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "delivered after loss of machine approval (relay, established, authorization) {failures:?}"
+    );
 }

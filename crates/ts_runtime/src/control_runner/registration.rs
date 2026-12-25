@@ -122,13 +122,18 @@ async fn post(
     Ok(response.into_read())
 }
 
-pub(super) async fn map(
+pub(super) fn map(
     config: &ts_control::Config,
     request: ts_control::MapRequest<'_>,
     client: &HttpConn,
-) -> Result<impl AsyncRead + Send + Unpin + 'static + use<>, Failure> {
-    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable)?;
-    post(client, config, Endpoint::Map, request.node_key, body).await
+) -> impl Future<Output = Result<impl AsyncRead + Send + Unpin + use<>, Failure>> + use<> {
+    // Serialize the borrowed map before handing the network operation
+    // to another task. The task needs neither the actor nor its auth key.
+    let node = request.node_key;
+    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable);
+    let client = client.clone();
+    let config = config.clone();
+    async move { post(&client, &config, Endpoint::Map, node, body?).await }
 }
 
 pub(super) async fn register(

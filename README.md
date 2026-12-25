@@ -115,6 +115,12 @@ re-sign a node key, which this SDK does not implement. Registration replies
 are limited to 1 MiB. Approval also requires HTTP 200 on the map stream.
 The first usable map may arrive later.
 
+Registration establishes authority. The control stream maintains it.
+When a map replaces the local `Node`, that record must include
+`MachineAuthorized: true`. Go omits the field for false. A delta without
+a local node leaves approval unchanged. Keepalives and changes to other
+nodes cannot change local machine approval.
+
 Control can withdraw authority through either endpoint with HTTP 401 or
 403. On `machine/map`, HTTP 404 also signals a removed node. This applies
 to endpoint updates as well as streaming requests. A denial, malformed
@@ -122,24 +128,34 @@ registration success, or request for login withdraws the previous map
 before the caller learns the result. A transport outage, rate limit, or
 server outage leaves the last map subject to its existing deadlines.
 
-Each control actor tags its registration results and stream events so a
-replacement ignores old messages. The peer tracker acknowledges each
-packet policy change. Only the tracker installs maps. It starts empty
-after a restart. The retained bus carries addresses for the netstack
-and cannot replay a grant.
+The control actor can process a withdrawal while waiting for an endpoint
+update or a diagnostic ping. Each stream allows one endpoint update and
+one ping in flight, each with a 30-second timeout. Further endpoint changes
+coalesce into the latest snapshot. Overlapping pings are skipped. A timeout
+or temporary error on an endpoint update leaves the stream running. A
+refusal takes precedence over any queued update. Retiring the stream cancels
+both requests. The actor tags results with its session identity so a
+replacement ignores old messages.
+
+Only the peer tracker installs maps. It starts empty after a restart and
+acknowledges each packet policy change. Peer lookups wait during interactive
+login. On terminal refusal the tracker clears its indexes and answers both
+pending and new lookups with no matches. Use `Device::is_authorized` to
+distinguish refusal from an ordinary lookup miss. The retained bus carries
+addresses for the netstack and cannot replay a grant.
 
 Withdrawal removes WireGuard peers and invalidates pending overlay sends.
 It cannot recall packets already handed off, erase data buffered in a
 socket, or close application sessions. Applications that require session
 termination on revocation must enforce that separately.
 
-The upstream `ts_control` 0.8.1 client omits the separate `Expired` flag
-and can lose sparse changes for the same node. The runtime reads the flags
+The upstream `ts_control` 0.8.1 node omits `MachineAuthorized` and `Expired`.
+The decoder can lose sparse changes for the same node. The runtime reads the flags
 and ordered `PeersChangedPatch` records alongside the upstream decoder.
 It applies patches after the full nodes in each frame. A future `KeyExpiry`
 alone cannot undo explicit expiry. A fresh node record can clear the flag.
 It also ignores map changes on keepalives. Remove this adapter once the
-upstream client handles all three cases.
+upstream client preserves these fields and applies the same ordering rules.
 
 ## Validation
 

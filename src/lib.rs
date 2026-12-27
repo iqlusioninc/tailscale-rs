@@ -339,7 +339,9 @@ impl Device {
 
     /// Look up a peer by tailnet IP address.
     ///
-    /// As with [`Self::peer_by_name`], terminal refusal yields `None`.
+    /// Only a unique host address identifies a peer. Local addresses,
+    /// ambiguous addresses and terminal refusal yield `None`.
+    /// Use [`Self::peers_with_route`] to query covering subnet routes.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })

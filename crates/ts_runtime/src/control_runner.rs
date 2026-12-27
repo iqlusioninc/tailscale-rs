@@ -1,15 +1,14 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::{sync::Arc, time::Duration};
 
-use futures::StreamExt;
+use futures::{StreamExt, future::BoxFuture};
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
-    prelude::{Message, ReplySender},
+    prelude::Message,
     reply::DelegatedReply,
-    supervision::RestartPolicy,
 };
-use tokio::sync::oneshot;
+use tokio::{io::AsyncRead, sync::oneshot, time::timeout};
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, StateUpdate,
@@ -17,41 +16,51 @@ use ts_control::{
 };
 
 use crate::{
-    Task,
     derp_latency::{self, DerpLatencyMeasurer},
     direct,
     env::Env,
     kv,
 };
 
-mod expiry;
+mod backoff;
+pub(crate) mod continuity;
+mod lend;
+mod map_stream;
 mod registration;
+mod report;
+mod schedule;
+use backoff::Backoff;
+use map_stream::WATCHDOG;
 use registration::Failure;
+use report::Report;
 
-use crate::{PeerTracker, peer_tracker::MapCommand};
+use crate::{
+    PeerTracker,
+    peer_tracker::{Incarnation, MapCommand},
+    waiter::Waiter,
+};
 
 /// A fresh map request has no resume handle. Its deltas can only refer
 /// to state from this response. Keep the identity on every frame, even
-/// across initial keepalives and a supervised actor restart.
+/// across initial keepalives.
 #[derive(Clone, Debug)]
 pub(crate) struct MapUpdate {
     pub(crate) session: Arc<()>,
-    pub(crate) state: Result<Arc<StateUpdate>, expiry::MapFailure>,
+    pub(crate) state: Result<Arc<StateUpdate>, map_stream::MapFailure>,
 }
 
-fn map_updates(
+pub(crate) fn map_updates(
     session: Arc<()>,
     reader: impl tokio::io::AsyncRead + Unpin,
 ) -> impl futures::Stream<Item = MapUpdate> {
-    expiry::map_stream(reader).map(move |state| MapUpdate {
+    map_stream::map_stream(reader).map(move |state| MapUpdate {
         session: session.clone(),
         state: state.map(Arc::new),
     })
 }
 
-// Kameo keeps the mailbox across a supervised restart. The actor ID
-// therefore identifies neither a registration attempt nor its reader.
-// Give each on_start a fresh tag and keep it through the final EOF.
+// The mailbox outlives each control session, including across a supervised
+// restart. Give every session a fresh tag and keep it through the final EOF.
 type MapEvent = StreamMessage<MapUpdate, (), Arc<()>>;
 type MapReader = tokio::task::JoinHandle<
     Result<futures::stream::BoxStream<'static, MapUpdate>, kameo::error::SendError<MapEvent>>,
@@ -60,13 +69,18 @@ type MapReader = tokio::task::JoinHandle<
 // Bound optional HTTP requests independently of the long-lived stream.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A login takes the user a while. Bound the wait anyway, as a silently dead
+// connection would never answer.
+const FOLLOWUP_TIMEOUT: Duration = Duration::from_secs(600);
+
 struct ActiveMap {
     conn: HttpConn,
     reader: MapReader,
     // Never cancel a POST to send newer endpoints. Its response could
     // withdraw authority. Remember only that a newer snapshot is needed.
     post: Option<EndpointPost>,
-    dirty: bool,
+    // Consecutive POSTs which control did not answer, for backoff.
+    failures: u32,
     ping: Option<AbortOnDropHandle<()>>,
 }
 
@@ -79,16 +93,26 @@ impl Drop for ActiveMap {
 
 /// Actor responsible for maintaining the connection to control.
 ///
-/// Delivers map responses in order to the peer tracker.
+/// Delivers map responses in order to the peer tracker. An outage, however
+/// long, retires only the current session: the runner starts another, and
+/// installed authority stands until control withdraws it or it expires.
 pub struct ControlRunner {
     params: Params,
     session: Arc<()>,
     state: RegState,
+    // The attempt to establish `session`. Dropping it cancels the attempt.
+    connector: Option<AbortOnDropHandle<()>>,
+    backoff: Backoff,
+    // The tracker instance which holds this session's map.
+    holder: Option<Incarnation>,
+    report: Report,
+    // The subscription first reports the current table, even when empty.
+    had_latencies: bool,
 
     endpoints: Vec<Endpoint>,
 
     self_node: Option<Node>,
-    pending_node_requests: Vec<PendingNodeRequest>,
+    pending_node_requests: Vec<Waiter<Option<Node>>>,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -115,7 +139,7 @@ impl core::fmt::Debug for AuthResponse {
 
 enum RegState {
     NotRegistered {
-        pending_auth_requests: Vec<ReplySender<AuthResponse>>,
+        pending_auth_requests: Vec<Waiter<AuthResponse>>,
     },
     AuthRequired(url::Url),
     Registered(ActiveMap),
@@ -128,11 +152,14 @@ async fn withdraw(
 ) -> Result<(), crate::Error> {
     // Submit directly to the supervised tracker, waiting for capacity
     // instead of forwarding through a second, nonblocking mailbox.
-    // A restart can drop an ask. Retrying an empty map is idempotent.
+    // A restart can drop an ask. Retrying an empty map is idempotent. A
+    // tracker which is gone for good has nobody left to tell.
     loop {
         match tracker.ask(withdrawal.clone()).await {
-            Err(kameo::error::SendError::ActorStopped) => continue,
-            result => break result?,
+            Err(kameo::error::SendError::ActorStopped) if tracker.is_alive() => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => break result.map(drop)?,
         }
     }
     Ok(())
@@ -157,11 +184,11 @@ impl RegState {
                 AuthResponse::KeyRejected,
                 MapCommand::Reject,
             ),
-            Failure::Unavailable => return Ok(()),
+            Failure::Unavailable(_) => return Ok(()),
         };
-        withdraw(tracker, withdrawal).await?;
+        let withdrawn = withdraw(tracker, withdrawal).await;
         self.update(state, response);
-        Ok(())
+        withdrawn
     }
 
     /// Update this to `new_state`, sending `value_for_pending` to any pending auth
@@ -174,7 +201,7 @@ impl RegState {
         } = old_state
         {
             for req in pending_auth_requests {
-                req.send(value_for_pending.clone());
+                req.resolve(&value_for_pending);
             }
         }
     }
@@ -211,14 +238,28 @@ pub enum ControlRunnerError {
     Crate(#[from] crate::Error),
 }
 
-// Only the current actor can authorize another registration attempt.
-// In particular, a stale challenge must not start another followup.
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+
+// What the connector does next. Only the current session is told to continue,
+// so a stale challenge cannot start another followup.
 #[derive(kameo::Reply)]
-struct Followup(Option<url::Url>);
+enum Next {
+    Done,
+    // Wait for the interactive login at this URL.
+    Followup(url::Url),
+    // Send the map request, without holding up the actor.
+    Map(HttpConn, BoxFuture<'static, Result<Reader, Failure>>),
+}
 
 struct RegisterResult {
     session: Arc<()>,
     result: Result<HttpConn, Failure>,
+}
+
+struct MapStarted {
+    session: Arc<()>,
+    conn: HttpConn,
+    result: Result<Reader, Failure>,
 }
 
 // The mailbox only wakes the actor. The active stream owns the decision,
@@ -238,7 +279,69 @@ impl EndpointPost {
         // its outcome synchronously after reading the status, before its
         // next await. Cancellation cannot erase an already observed denial.
         self.task.abort();
-        self.outcome.await.unwrap_or(Err(Failure::Unavailable))
+        self.outcome
+            .await
+            .unwrap_or(Err(Failure::Unavailable(None)))
+    }
+}
+
+/// One attempt at a session: dial, register, then request the map. Every
+/// decision is the runner's. This task only waits on the network.
+async fn connect(
+    params: Params,
+    session: Arc<()>,
+    runner: WeakActorRef<ControlRunner>,
+    delay: Duration,
+    mut followup: Option<url::Url>,
+) {
+    tokio::time::sleep(delay).await;
+    let conn = params.dial().await;
+    loop {
+        let result = match &conn {
+            Some(conn) => {
+                let limit = match followup {
+                    Some(_) => FOLLOWUP_TIMEOUT,
+                    None => WATCHDOG,
+                };
+                let attempt = registration::register(&params, followup.take(), conn);
+                match timeout(limit, attempt).await {
+                    Ok(result) => result.map(|()| conn.clone()),
+                    Err(_) => Err(Failure::Unavailable(None)),
+                }
+            }
+            None => Err(Failure::Unavailable(None)),
+        };
+        // Hold the actor only while asking, so that it can stop meanwhile.
+        let Some(actor) = runner.upgrade() else {
+            return;
+        };
+        // Wait for any withdrawal before sending a followup.
+        let next = actor
+            .ask(RegisterResult {
+                session: session.clone(),
+                result,
+            })
+            .await;
+        drop(actor);
+        match next {
+            Ok(Next::Followup(url)) => followup = Some(url),
+            Ok(Next::Map(conn, request)) => {
+                // Go's watchdog covers the initial response too.
+                let result = timeout(WATCHDOG, request)
+                    .await
+                    .unwrap_or(Err(Failure::Unavailable(None)));
+                if let Some(actor) = runner.upgrade() {
+                    let message = MapStarted {
+                        session,
+                        conn,
+                        result,
+                    };
+                    let _sent = actor.tell(message).await;
+                }
+                return;
+            }
+            Ok(Next::Done) | Err(_) => return,
+        }
     }
 }
 
@@ -247,62 +350,6 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let dial = params.env.ask::<DialerActor, _>(
-            None,
-            DialNext {
-                url: params.config.server_url.clone(),
-            },
-            true,
-        );
-        #[cfg(test)]
-        let dial = async {
-            match &params.connection {
-                Some(conn) => Ok(conn.clone()),
-                None => dial.await,
-            }
-        };
-        let client = dial.await?;
-
-        let session = Arc::new(());
-        Task::supervise_with(&slf, {
-            let session = session.clone();
-            let aref = slf.downgrade();
-            let client = client.clone();
-            let params = params.clone();
-
-            move || {
-                let aref = aref.clone();
-                let session = session.clone();
-                let client = client.clone();
-                let params = params.clone();
-
-                async move {
-                    let mut followup = None;
-
-                    loop {
-                        let result = registration::register(&params, followup, &client).await;
-                        let Some(aref) = aref.upgrade() else {
-                            return;
-                        };
-                        // Wait for withdrawal before sending a followup.
-                        let reply = aref
-                            .ask(RegisterResult {
-                                session: session.clone(),
-                                result: result.map(|_| client.clone()),
-                            })
-                            .await;
-                        let Ok(Followup(Some(url))) = reply else {
-                            return;
-                        };
-                        followup = Some(url);
-                    }
-                }
-            }
-        })
-        .restart_policy(RestartPolicy::Transient)
-        .spawn()
-        .await;
-
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
         params
             .env
@@ -314,16 +361,25 @@ impl kameo::Actor for ControlRunner {
 
         params.env.register(None, &slf).await?;
 
-        Ok(Self {
-            session,
+        let mut runner = Self {
+            session: Arc::new(()),
             state: RegState::NotRegistered {
                 pending_auth_requests: Default::default(),
             },
+            connector: None,
+            backoff: Default::default(),
+            holder: None,
+            report: Report::default(),
+            had_latencies: false,
             params,
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
-        })
+        };
+        // Connect in a task: the actor must stay responsive, including to a
+        // stop request, for as long as control is unreachable.
+        runner.reconnect(&slf, None);
+        Ok(runner)
     }
 }
 
@@ -344,8 +400,9 @@ impl ControlRunner {
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::Ipv4(replier));
+            Waiter::queue(&mut self.pending_node_requests, replier, |node| {
+                node.as_ref().map(|n| n.tailnet_address.ipv4.addr())
+            });
         }
 
         deleg
@@ -366,8 +423,9 @@ impl ControlRunner {
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::Ipv6(replier));
+            Waiter::queue(&mut self.pending_node_requests, replier, |node| {
+                node.as_ref().map(|n| n.tailnet_address.ipv6.addr())
+            });
         }
 
         deleg
@@ -388,8 +446,7 @@ impl ControlRunner {
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
-                .push(PendingNodeRequest::SelfNode(replier));
+            Waiter::queue(&mut self.pending_node_requests, replier, Clone::clone);
         }
 
         deleg
@@ -411,7 +468,7 @@ impl ControlRunner {
             } => {
                 let (deleg, replier) = ctx.reply_sender();
                 if let Some(replier) = replier {
-                    pending_auth_requests.push(replier);
+                    Waiter::queue(pending_auth_requests, replier, Clone::clone);
                 }
 
                 deleg
@@ -422,6 +479,21 @@ impl ControlRunner {
 }
 
 impl Params {
+    async fn dial(&self) -> Option<HttpConn> {
+        #[cfg(test)]
+        if let Some(conn) = &self.connection {
+            return Some(conn.clone());
+        }
+        let dial = DialNext {
+            url: self.config.server_url.clone(),
+        };
+        self.env
+            .ask::<DialerActor, _>(None, dial, true)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "connecting to control"))
+            .ok()
+    }
+
     // Request the map stream or update this node's endpoints on control.
     fn map_request(
         &self,
@@ -469,15 +541,46 @@ impl Params {
 }
 
 impl ControlRunner {
+    /// Retire this session, if any, and start the next. Installed authority
+    /// stands, subject to its original deadlines.
+    fn reconnect(&mut self, runner: &ActorRef<Self>, asked: Option<Duration>) {
+        if matches!(self.state, RegState::AuthKeyRejected) {
+            return;
+        }
+        self.session = Arc::new(());
+        self.holder = None;
+        if matches!(self.state, RegState::Registered(_)) {
+            // Dropping the map cancels its reader and requests.
+            self.state = RegState::NotRegistered {
+                pending_auth_requests: Vec::new(),
+            };
+        }
+        // Keep waiting on the login URL the user already has.
+        let followup = match &self.state {
+            RegState::AuthRequired(url) => Some(url.clone()),
+            _ => None,
+        };
+        let delay = self.backoff.next(asked);
+        tracing::debug!(?delay, "connecting to control");
+        let attempt = connect(
+            self.params.clone(),
+            self.session.clone(),
+            runner.downgrade(),
+            delay,
+            followup,
+        );
+        self.connector = Some(AbortOnDropHandle::new(tokio::spawn(attempt)));
+    }
+
     async fn failed<R: kameo::reply::Reply>(
         &mut self,
         failure: Failure,
         ctx: &mut Context<Self, R>,
-    ) -> Followup {
-        if matches!(failure, Failure::Unavailable) {
-            // A new runner will reconnect. Only the transport was lost.
-            ctx.stop();
-            return Followup(None);
+    ) -> Next {
+        if let Failure::Unavailable(asked) = failure {
+            // Only the transport was lost.
+            self.reconnect(ctx.actor_ref(), asked);
+            return Next::Done;
         }
         if self
             .state
@@ -485,50 +588,64 @@ impl ControlRunner {
             .await
             .is_err()
         {
-            tracing::error!("failed to withdraw the previous map");
-            ctx.stop();
-            return Followup(None);
+            // The tracker withdraws the packet map before announcing it.
+            tracing::error!("failed to announce the withdrawal");
         }
 
         self.self_node = None;
         if let RegState::AuthRequired(url) = &self.state {
             // Address requests can still complete after interactive login.
-            return Followup(Some(url.clone()));
+            return Next::Followup(url.clone());
         }
-        for request in self.pending_node_requests.drain(..) {
-            match request {
-                PendingNodeRequest::Ipv4(sender) => sender.send(None),
-                PendingNodeRequest::Ipv6(sender) => sender.send(None),
-                PendingNodeRequest::SelfNode(sender) => sender.send(None),
-            }
+        for request in core::mem::take(&mut self.pending_node_requests) {
+            request.resolve(&None);
         }
-        Followup(None)
+        Next::Done
     }
 
-    fn update_map_request(&mut self, ctx: &mut Context<Self, ()>) {
+    fn report_changed(&mut self, ctx: &mut Context<Self, ()>) {
+        self.report = self.report.changed();
+        self.report_owed(ctx);
+    }
+
+    /// Write what control is owed, unless there is no stream to write beside
+    /// or a write is already outstanding.
+    fn report_owed(&mut self, ctx: &mut Context<Self, ()>) {
         let RegState::Registered(active) = &mut self.state else {
             return;
         };
         if active.post.is_some() {
-            active.dirty = true;
             return;
         }
+        let Some(writing) = self.report.write() else {
+            return;
+        };
+        self.report = writing;
 
         let post = self
             .params
             .map_request(&self.endpoints, false, &active.conn);
+        let failures = active.failures;
         let session = self.session.clone();
         let runner = ctx.actor_ref().downgrade();
         let (complete, outcome) = oneshot::channel();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let result = tokio::time::timeout(REQUEST_TIMEOUT, post)
+            let result = timeout(REQUEST_TIMEOUT, post)
                 .await
-                .unwrap_or(Err(Failure::Unavailable))
+                .unwrap_or(Err(Failure::Unavailable(None)))
                 .map(drop);
-            if complete.send(result).is_ok()
-                && let Some(runner) = runner.upgrade()
-            {
-                let _sent = runner.tell(EndpointReady { session }).await;
+            // A POST which went unanswered is sent again, after a delay.
+            let delay = match &result {
+                Err(Failure::Unavailable(asked)) => Some(backoff::wait(failures, *asked)),
+                _ => None,
+            };
+            if complete.send(result).is_ok() {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(runner) = runner.upgrade() {
+                    let _sent = runner.tell(EndpointReady { session }).await;
+                }
             }
         }));
         active.post = Some(EndpointPost { task, outcome });
@@ -549,12 +666,16 @@ impl Message<EndpointReady> for ControlRunner {
             return;
         };
         match post.finish().await {
+            Ok(()) => {
+                active.failures = 0;
+                self.report = self.report.acknowledged();
+                self.report_owed(ctx);
+            }
             // An unavailable endpoint POST says nothing about the map
             // stream. Do not interrupt it or extend any existing lease.
-            Ok(()) | Err(Failure::Unavailable) => {
-                if core::mem::take(&mut active.dirty) {
-                    self.update_map_request(ctx);
-                }
+            Err(Failure::Unavailable(_)) => {
+                active.failures = active.failures.saturating_add(1);
+                self.report_owed(ctx);
             }
             Err(failure) => {
                 self.failed(failure, ctx).await;
@@ -564,7 +685,7 @@ impl Message<EndpointReady> for ControlRunner {
 }
 
 impl Message<RegisterResult> for ControlRunner {
-    type Reply = Followup;
+    type Reply = Next;
 
     async fn handle(
         &mut self,
@@ -577,16 +698,42 @@ impl Message<RegisterResult> for ControlRunner {
                 RegState::NotRegistered { .. } | RegState::AuthRequired(_)
             )
         {
-            return Followup(None);
+            return Next::Done;
         }
 
         let conn = match msg.result {
             Ok(conn) => conn,
             Err(failure) => return self.failed(failure, ctx).await,
         };
-        let reader = match self.params.map_request(&self.endpoints, true, &conn).await {
+        // Any login is complete. Queries now wait for the map.
+        if matches!(self.state, RegState::AuthRequired(_)) {
+            self.state = RegState::NotRegistered {
+                pending_auth_requests: Vec::new(),
+            };
+        }
+        let request = self.params.map_request(&self.endpoints, true, &conn);
+        Next::Map(
+            conn,
+            Box::pin(async move { request.await.map(|r| Box::new(r) as Reader) }),
+        )
+    }
+}
+
+impl Message<MapStarted> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: MapStarted, ctx: &mut Context<Self, ()>) {
+        if !Arc::ptr_eq(&self.session, &msg.session)
+            || !matches!(self.state, RegState::NotRegistered { .. })
+        {
+            return;
+        }
+        let reader = match msg.result {
             Ok(reader) => reader,
-            Err(failure) => return self.failed(failure, ctx).await,
+            Err(failure) => {
+                self.failed(failure, ctx).await;
+                return;
+            }
         };
         let stream = map_updates(self.session.clone(), reader);
         let reader = ctx
@@ -594,22 +741,17 @@ impl Message<RegisterResult> for ControlRunner {
             .attach_stream(stream.boxed(), (), self.session.clone());
         self.state.update(
             RegState::Registered(ActiveMap {
-                conn,
+                conn: msg.conn,
                 reader,
                 post: None,
-                dirty: false,
+                failures: 0,
                 ping: None,
             }),
             AuthResponse::Authorized,
         );
-        Followup(None)
+        self.backoff.connected();
+        self.report_owed(ctx);
     }
-}
-
-enum PendingNodeRequest {
-    Ipv4(ReplySender<Option<Ipv4Addr>>),
-    Ipv6(ReplySender<Option<Ipv6Addr>>),
-    SelfNode(ReplySender<Option<Node>>),
 }
 
 enum StreamEnd {
@@ -621,23 +763,32 @@ impl ControlRunner {
     async fn end_stream(&mut self, reason: StreamEnd, ctx: &mut Context<Self, ()>) {
         // EOF can overtake a queued endpoint notification. Check the
         // completed status before retaining any offline authority.
+        let mut asked = None;
         if let RegState::Registered(active) = &mut self.state
             && let Some(post) = active.post.take()
-            && let Err(Failure::Rejected) = post.finish().await
         {
-            self.failed(Failure::Rejected, ctx).await;
-            return;
+            match post.finish().await {
+                Ok(()) => self.report = self.report.acknowledged(),
+                Err(Failure::Rejected) => {
+                    self.failed(Failure::Rejected, ctx).await;
+                    return;
+                }
+                Err(Failure::Unavailable(wait)) => asked = wait,
+                Err(Failure::Pending(_)) => {}
+            }
         }
         // A missed update invalidates the base for deltas. Wait for a
         // fresh map without treating a decode error as a login refusal.
-        if matches!(reason, StreamEnd::LostSync)
-            && withdraw(&self.params.tracker, MapCommand::Withdraw)
+        if matches!(reason, StreamEnd::LostSync) {
+            if withdraw(&self.params.tracker, MapCommand::Withdraw)
                 .await
                 .is_err()
-        {
-            tracing::error!("failed to withdraw an undecodable map");
+            {
+                tracing::error!("failed to announce the withdrawal");
+            }
+            self.self_node = None;
         }
-        ctx.stop();
+        self.reconnect(ctx.actor_ref(), asked);
     }
 }
 
@@ -645,9 +796,9 @@ impl Message<MapEvent> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, msg: MapEvent, ctx: &mut Context<Self, Self::Reply>) {
-        let RegState::Registered(active) = &mut self.state else {
+        if !matches!(self.state, RegState::Registered(_)) {
             return;
-        };
+        }
         let update = match msg {
             StreamMessage::Next(update) if Arc::ptr_eq(&update.session, &self.session) => update,
             StreamMessage::Finished(session) if Arc::ptr_eq(&session, &self.session) => {
@@ -662,27 +813,31 @@ impl Message<MapEvent> for ControlRunner {
         // or policy. Wait for the same withdrawal as a control refusal.
         let msg = match &update.state {
             Ok(msg) => msg,
-            Err(expiry::MapFailure::MachineDenied) => {
+            Err(map_stream::MapFailure::MachineDenied) => {
                 self.failed(Failure::Rejected, ctx).await;
                 return;
             }
-            Err(expiry::MapFailure::LostSync) => {
+            Err(map_stream::MapFailure::LostSync) => {
                 self.end_stream(StreamEnd::LostSync, ctx).await;
                 return;
             }
         };
 
-        if self
-            .params
-            .tracker
-            .ask(MapCommand::Apply(update.clone()))
-            .await
-            .is_err()
-        {
-            tracing::error!("failed to install network map");
-            ctx.stop();
-            return;
+        let apply = MapCommand::Apply(update.clone(), self.holder.clone());
+        match self.params.tracker.ask(apply).await {
+            Ok(receipt) => {
+                self.holder = Some(receipt.holder);
+                self.self_node = receipt.local;
+            }
+            Err(_) => {
+                tracing::error!("the peer tracker lost the map");
+                self.end_stream(StreamEnd::LostSync, ctx).await;
+                return;
+            }
         }
+        let RegState::Registered(active) = &mut self.state else {
+            return;
+        };
 
         // A diagnostic echo also waits for HTTP. Permit one at a time
         // without holding up any later map frames.
@@ -696,25 +851,20 @@ impl Message<MapEvent> for ControlRunner {
             })));
         }
 
-        if let Some(dial_plan) = &msg.dial_plan
-            && self
+        if let Some(dial_plan) = &msg.dial_plan {
+            let update = UpdateDialPlan {
+                dial_plan: dial_plan.clone(),
+            };
+            match self
                 .params
                 .env
-                .ask::<DialerActor, _>(
-                    None,
-                    UpdateDialPlan {
-                        dial_plan: dial_plan.clone(),
-                    },
-                    true,
-                )
+                .ask::<DialerActor, _>(None, update, true)
                 .await
-                .unwrap()
-        {
-            tracing::trace!(new_dial_plan = ?dial_plan);
-        }
-
-        if let Some(node) = msg.node.as_ref() {
-            self.self_node = Some(node.clone());
+            {
+                Ok(true) => tracing::trace!(new_dial_plan = ?dial_plan),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "updating the dial plan"),
+            }
         }
 
         if let Some(derp_map) = &msg.derp {
@@ -723,22 +873,14 @@ impl Message<MapEvent> for ControlRunner {
             for (id, region) in derp_map {
                 txn.DerpMap.insert(*id, region.clone());
             }
-            txn.commit().unwrap();
+            if let Err(error) = txn.commit() {
+                tracing::error!(%error, "storing the DERP map");
+            }
         }
 
-        if let Some(node) = &self.self_node {
-            for req in self.pending_node_requests.drain(..) {
-                match req {
-                    PendingNodeRequest::Ipv4(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv4.addr()));
-                    }
-                    PendingNodeRequest::Ipv6(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv6.addr()));
-                    }
-                    PendingNodeRequest::SelfNode(sender) => {
-                        sender.send(Some(node.clone()));
-                    }
-                }
+        if self.self_node.is_some() {
+            for req in core::mem::take(&mut self.pending_node_requests) {
+                req.resolve(&self.self_node);
             }
         }
     }
@@ -753,7 +895,7 @@ impl Message<direct::NewEndpoints> for ControlRunner {
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request(ctx);
+        self.report_changed(ctx);
     }
 }
 
@@ -768,7 +910,12 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
         match msg {
             StreamMessage::Next(notifications) => {
                 if kv::has_derp_latency(&notifications) {
-                    self.update_map_request(ctx);
+                    let present = !self.params.env.kv_store().DerpLatency.is_empty();
+                    // Skip an initial empty snapshot, but report removals too.
+                    let had = core::mem::replace(&mut self.had_latencies, present);
+                    if had || present {
+                        self.report_changed(ctx);
+                    }
                 }
             }
             StreamMessage::Finished(()) => {
@@ -806,9 +953,15 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
-            .await
+        // This actor serves one dial at a time, so none may hang it.
+        let dial = self
+            .dialer
+            .full_connect_next(&url, &self.env.keys.machine_keys);
+        timeout(REQUEST_TIMEOUT, dial).await.unwrap_or_else(|_| {
+            Err(ControlError::NetworkError(
+                ts_control::Operation::ConnectToControlServer,
+            ))
+        })
     }
 
     #[message]
@@ -817,5 +970,7 @@ impl DialerActor {
     }
 }
 
+#[cfg(test)]
+mod recovery;
 #[cfg(test)]
 mod review;

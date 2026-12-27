@@ -218,7 +218,7 @@ async fn no_credentials_in_diagnostics_even_with_log_always() {
     ] {
         assert!(matches!(
             exchange(&params, status, reply(false, false, MARKER, ""), None).await,
-            Err(Failure::Unavailable)
+            Err(Failure::Unavailable(_))
         ));
     }
     assert!(!LEAK.load(Relaxed));
@@ -267,7 +267,7 @@ async fn map_refusal_differs_from_an_outage() {
             match status {
                 StatusCode::OK => assert!(result.is_ok()),
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                    assert!(matches!(result, Err(Failure::Unavailable)))
+                    assert!(matches!(result, Err(Failure::Unavailable(_))))
                 }
                 _ => assert!(matches!(result, Err(Failure::Rejected))),
             }
@@ -277,6 +277,37 @@ async fn map_refusal_differs_from_an_outage() {
             assert!(err.is_cancelled(), "{err}");
         }
     }
+}
+
+#[test]
+fn rate_limits_carry_the_wait_control_asked_for() {
+    let asked = |status, header| match Endpoint::Map.check(status, header) {
+        Err(Failure::Unavailable(wait)) => wait,
+        _ => panic!("expected an outage"),
+    };
+    let seconds = |n| Some(std::time::Duration::from_secs(n));
+    let (limited, busy) = (
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    assert_eq!(asked(limited, Some("90")), seconds(90));
+    assert_eq!(asked(busy, Some(" 5 ")), seconds(5));
+    assert_eq!(asked(busy, None), None);
+    assert_eq!(asked(StatusCode::INTERNAL_SERVER_ERROR, Some("90")), None);
+    for unusable in [
+        None,
+        Some("0"),
+        Some("3601"),
+        Some("soon"),
+        Some("Thu, 01 Jan 1970 00:00:00 GMT"),
+    ] {
+        let wait = asked(limited, unusable).unwrap();
+        assert!((5..10).contains(&wait.as_secs()), "{unusable:?}");
+    }
+    let later = jiff::Timestamp::now() + std::time::Duration::from_secs(100);
+    let date = later.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let wait = asked(limited, Some(&date)).unwrap();
+    assert!((98..=100).contains(&wait.as_secs()), "{wait:?}");
 }
 
 fn local_frame(key: ts_keys::NodePublicKey, last: u8) -> Vec<u8> {
@@ -300,8 +331,8 @@ async fn terminal_refusal_resolves_peer_lookups() {
 
 async fn exercise_removal(check_lookups: bool) {
     use super::super::{
-        AuthResponse, AuthUrl, ControlRunner, EndpointReady, Followup, Ipv4, MapEvent,
-        RegisterResult, map_updates,
+        AuthResponse, AuthUrl, ControlRunner, EndpointReady, Ipv4, MapEvent, Next, RegisterResult,
+        map_updates,
     };
     use crate::{Env, PeerTracker, Spawn, direct::NewEndpoints};
     use futures::{StreamExt, stream};
@@ -386,7 +417,7 @@ async fn exercise_removal(check_lookups: bool) {
                 "https://invalid.invalid/old".parse().unwrap(),
             )),
         };
-        assert!(matches!(runner.ask(stale).await, Ok(Followup(None))));
+        assert!(matches!(runner.ask(stale).await, Ok(Next::Done)));
         assert_eq!(runner.ask(Ipv4).await.unwrap(), ip);
         assert_eq!(
             closed.try_recv(),
@@ -479,7 +510,7 @@ async fn self_denial_survives_an_escaped_capability_in_a_peer_patch() {
 
 #[tokio::test]
 async fn unreadable_expiry_patch_requires_a_fresh_map() {
-    exercise_stream(Change::EscapedExpiry).await;
+    exercise_stream(Change::UnreadableExpiry).await;
 }
 
 #[tokio::test]
@@ -492,7 +523,7 @@ enum Change {
     EofAndReject,
     EofOnly,
     EscapedPeer,
-    EscapedExpiry,
+    UnreadableExpiry,
     RemovePeer,
     DenyDuringPost,
     DenyDuringPing,
@@ -567,8 +598,8 @@ async fn exercise_stream(change: Change) {
     // Give the test control over each outstanding HTTP response. Dropping
     // the server-side receiver also makes request cancellation observable.
     let (posts, mut replies) = mpsc::channel(3);
-    // After losing sync, hold back the new snapshot until we observe
-    // withdrawal. The supervisor uses the same test HTTP/2 connection.
+    // After losing the stream, hold back the next snapshot until the test has
+    // observed the loss. The next session uses the same test connection.
     let (restarted, mut snapshots) = mpsc::channel(1);
     let remove = Arc::new(Notify::new());
     let server = tokio::spawn({
@@ -607,15 +638,14 @@ async fn exercise_stream(change: Change) {
                             });
                         }
                         let next = match change {
-                            Change::EscapedExpiry => {
-                                json!({"PeersChangedPatch":[{"NodeID":7,"KeyExpiry":"1970-01-01T00:00:00Z",
-                                    "CapMap":{"https://example.org/cap?a=1&b=2":[]}}]})
+                            Change::UnreadableExpiry => {
+                                json!({"PeersChangedPatch":[{"NodeID":7,"KeyExpiry":"not a time"}]})
                             }
                             Change::EscapedPeer => {
                                 let mut replacement = initial["Node"].clone();
                                 replacement["MachineAuthorized"] = json!(false);
                                 json!({"Node":replacement,"PeersChangedPatch":[{"NodeID":7,
-                                    "CapMap":{"https://example.org/cap?a=1&b=2":[]}}]})
+                                    "CapMap":{"https://example.org/cap?a=\"1\"":[]}}]})
                             }
                             Change::EofOnly
                             | Change::EofAndReject
@@ -685,11 +715,7 @@ async fn exercise_stream(change: Change) {
         auth_key: None,
         env,
     };
-    let runner = if matches!(change, Change::EscapedExpiry) {
-        ControlRunner::supervise(&watcher, params).spawn().await
-    } else {
-        ControlRunner::spawn(params)
-    };
+    let runner = ControlRunner::spawn(params);
     let deadline = if matches!(change, Change::Timeout) {
         super::super::REQUEST_TIMEOUT + Duration::from_secs(5)
     } else {
@@ -726,7 +752,7 @@ async fn exercise_stream(change: Change) {
 
         if matches!(
             change,
-            Change::EofAndReject | Change::EofOnly | Change::EscapedPeer | Change::EscapedExpiry
+            Change::EofAndReject | Change::EofOnly | Change::EscapedPeer | Change::UnreadableExpiry
         ) {
             let id = *kv
                 .begin_ro_transaction(crate::peer_tracker::KV_OWNER)
@@ -740,13 +766,15 @@ async fn exercise_stream(change: Change) {
             } else {
                 remove.notify_one();
             }
-            match change {
-                Change::EofOnly => assert!(matches!(
-                    runner.wait_for_shutdown_result().await,
-                    Ok(kameo::error::ActorStopReason::Normal)
-                )),
-                _ => deleted.notified().await,
-            }
+            // Once the next session asks for a map, the runner has handled
+            // the end of this one.
+            let resume = match change {
+                Change::EofOnly => Some(snapshots.recv().await.unwrap()),
+                _ => {
+                    deleted.notified().await;
+                    None
+                }
+            };
             let exchange = super::super::review::first_packet(
                 &core,
                 id,
@@ -757,6 +785,7 @@ async fn exercise_stream(change: Change) {
             )
             .await;
             if matches!(change, Change::EofOnly) {
+                drop(resume);
                 assert_eq!(exchange.unwrap().received.values().flatten().count(), 1);
                 assert!(tracker.ask(query()).await.unwrap().is_some());
                 return;
@@ -770,7 +799,7 @@ async fn exercise_stream(change: Change) {
                     .next()
                     .is_none()
             );
-            if matches!(change, Change::EscapedExpiry) {
+            if matches!(change, Change::UnreadableExpiry) {
                 // A new registration alone cannot restore the previous map.
                 // A queued lookup and packet delivery recover with a fresh one.
                 let resume = snapshots.recv().await.unwrap();

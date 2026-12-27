@@ -22,8 +22,12 @@ jobs:
         working-directory: crates/net/ts_dataplane/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
+          37618a6ba17f26350dd385216ac87d19df60aa8d209768c6c8f254bead3bb610  admit.shk
+          a5754d865670ee68651802256666259d637869eae04c1b436cc5b803ddcf098d  admit.shkc
           df2e5cf5566ede8470acc405b68664b779c347d8e33f1c22eb56650d93c0f66b  continuity.shk
           3d8502e5bc44ea550112c09fba00fb1c9aa9962bbe151b6eeeff209a68bcbcb3  continuity.shkc
+          4bd910a234e207e07648a93a918a0b17cbeec301fc649f281da2f80c2492e68e  open.shk
+          ff34d0e80c36839e87760ef83b0b521ac12706421996988132edcf11332d2dd7  open.shkc
           b1e1621409259743f5302f7168492075c020297feec5a65cbcfcf385c5f9f959  packet.shk
           1c828043456dd718a580def26b9109de350c248add22cc2b9865a4eda280df5b  packet.shkc
           EOF
@@ -38,3 +42,23 @@ jobs:
           fi
       - run: cargo package --workspace --locked
       - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml selects stable, so name the toolchain to cargo.
+      - run: rustup toolchain install 1.92 --profile minimal --component clippy
+      - run: cargo +1.92 clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo +1.92 test --workspace --locked
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo install --locked kani-verifier --version 0.68.0
+      - run: cargo kani setup
+      - run: ./scripts/kani.sh

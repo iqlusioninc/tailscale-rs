@@ -246,6 +246,14 @@ impl DataPlane {
             }
         }
 
+        // A reply lease needs the key it was opened under, the local address
+        // it names, and the peer's ownership of the other.
+        self.flows.retain(|id, local, remote| {
+            let key = |map: &NetworkMap| map.peers.get(&id).map(|node| node.key);
+            key(&self.map) == key(&next) && next.local.owns(local) && next.permits(id, remote, now)
+        });
+        self.flows.retain_peers(|id| next.peers.contains_key(&id));
+
         self.expiries.clear();
         for (&id, node) in &next.peers {
             let tunnel = ts_tunnel::PeerId(id.0);
@@ -290,6 +298,7 @@ impl DataPlane {
             }
             self.expiries.pop_first();
             self.wireguard.remove_peer(ts_tunnel::PeerId(id.0));
+            self.flows.retain(|peer, _, _| peer != id);
         }
     }
 

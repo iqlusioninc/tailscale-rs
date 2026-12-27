@@ -2,6 +2,9 @@
 //! HTTP/2 connection and wire types. Its register helper traces the serialized
 //! key and ignores negative fields when MachineAuthorized is true.
 
+use std::time::Duration;
+
+use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_capabilityversion::CapabilityVersion;
@@ -19,7 +22,8 @@ const MAX_REPLY: usize = 1 << 20;
 pub(super) enum Failure {
     Pending(Url),
     Rejected,
-    Unavailable,
+    /// Nothing was decided. Control may ask for a delay before trying again.
+    Unavailable(Option<Duration>),
 }
 
 // Only these fields in tailcfg.RegisterResponse decide admission. Go's
@@ -81,7 +85,7 @@ impl Endpoint {
         }
     }
 
-    fn check(self, status: StatusCode) -> Result<(), Failure> {
+    fn check(self, status: StatusCode, retry_after: Option<&str>) -> Result<(), Failure> {
         match (self, status) {
             (_, StatusCode::OK) => Ok(()),
             (_, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Err(Failure::Rejected),
@@ -93,9 +97,31 @@ impl Endpoint {
             (_, status) if status.is_success() => Err(Failure::Rejected),
             // In particular, rate limiting and service outages establish
             // nothing about existing grants, even with an error body.
-            _ => Err(Failure::Unavailable),
+            // As in Go, 429 is a rate limit, as is 503 with Retry-After.
+            (_, StatusCode::TOO_MANY_REQUESTS) => {
+                Err(Failure::Unavailable(Some(retry_delay(retry_after))))
+            }
+            (_, StatusCode::SERVICE_UNAVAILABLE) if retry_after.is_some() => {
+                Err(Failure::Unavailable(Some(retry_delay(retry_after))))
+            }
+            _ => Err(Failure::Unavailable(None)),
         }
     }
+}
+
+/// The wait a `Retry-After` header asks for. As Go's client, fall back to a few
+/// seconds if it is absent, unreadable, past, or more than an hour.
+fn retry_delay(header: Option<&str>) -> Duration {
+    header
+        .and_then(|value| match value.trim().parse() {
+            Ok(seconds) => Some(Duration::from_secs(seconds)),
+            Err(_) => {
+                let at = jiff::fmt::rfc2822::parse(value.trim()).ok()?.timestamp();
+                Duration::try_from(at.duration_since(Timestamp::now())).ok()
+            }
+        })
+        .filter(|wait| !wait.is_zero() && *wait <= Duration::from_secs(3600))
+        .unwrap_or_else(|| Duration::from_secs(rand::random_range(5..10)))
 }
 
 async fn post(
@@ -108,17 +134,18 @@ async fn post(
     let url = config
         .server_url
         .join(endpoint.path())
-        .map_err(|_| Failure::Unavailable)?;
+        .map_err(|_| Failure::Unavailable(None))?;
     let node = node_key
         .to_string()
         .parse()
-        .map_err(|_| Failure::Unavailable)?;
+        .map_err(|_| Failure::Unavailable(None))?;
     let headers = [(HeaderName::from_static("ts-lb"), node)];
     let response = client
         .post(&url, headers, BytesBody::from(body))
         .await
-        .map_err(|_| Failure::Unavailable)?;
-    endpoint.check(response.status())?;
+        .map_err(|_| Failure::Unavailable(None))?;
+    let retry_after = response.headers().get("retry-after");
+    endpoint.check(response.status(), retry_after.and_then(|v| v.to_str().ok()))?;
     Ok(response.into_read())
 }
 
@@ -130,7 +157,7 @@ pub(super) fn map(
     // Serialize the borrowed map before handing the network operation
     // to another task. The task needs neither the actor nor its auth key.
     let node = request.node_key;
-    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable);
+    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable(None));
     let client = client.clone();
     let config = config.clone();
     async move { post(&client, &config, Endpoint::Map, node, body?).await }
@@ -158,14 +185,14 @@ pub(super) async fn register(
         ephemeral: config.ephemeral,
         ..Default::default()
     };
-    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable)?;
+    let body = serde_json::to_vec(&request).map_err(|_| Failure::Unavailable(None))?;
     let response = post(client, config, Endpoint::Register, request.node_key, body).await?;
     let mut body = Vec::new();
     response
         .take((MAX_REPLY + 1) as u64)
         .read_to_end(&mut body)
         .await
-        .map_err(|_| Failure::Unavailable)?;
+        .map_err(|_| Failure::Unavailable(None))?;
     if body.len() > MAX_REPLY {
         return Err(Failure::Rejected);
     }

@@ -107,7 +107,8 @@ impl State {
     /// metric (if there is one).
     ///
     /// Includes routes on down interfaces.
-    #[expect(dead_code)]
+    // Rust 1.92 counts the call from `up_routes`; later releases do not.
+    #[allow(dead_code)]
     pub fn routes(&self) -> impl Iterator<Item = (InterfaceId, ts_netmon::Route, usize)> {
         self.routes
             .iter()

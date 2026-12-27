@@ -4,10 +4,18 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## Unreleased - January 2027
 
-Require `etherparse` 0.19.2 or later in the 0.19 series for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
-
+- Admit replies to TCP connections, UDP datagrams and ICMP echo requests which this node initiates. The filter dropped them unless a rule named the local port. A UDP port which a peer has reached through policy gains that peer no authority by answering. A request grants this only once encrypted, so one discarded while waiting for a handshake grants nothing.
+- Check the entire incoming batch before opening or renewing reply leases for requests it releases. Verify the order with Kani.
+- Decode every escaped JSON string in map updates. A name such as `Tom & Jerry` made the whole update unreadable.
+- Reconnect to control without a restart limit, backing off to 30 seconds and honoring `Retry-After`. Resend changed endpoints and latencies until control acknowledges them. `Device::new` no longer waits for control. Drop a connection whose registration, map request or next frame takes more than 120 seconds.
+- Compute each peer update before publishing it. Peers which exchanged names or addresses panicked the peer tracker until the runtime gave up. Leave out records which share a node key, and resolve an ambiguous name to no peer.
+- Start the peer tracker with an empty map after a restart and request a complete one. Refuse a delta whose base the tracker does not hold.
+- Return a peer for a tailnet IP lookup only when exactly one published peer claims that host address and it is not local.
+- Return only peers whose route covers the address from `Device::peers_with_route`. It could return the owner of a neighbouring subnet.
+- Require `etherparse` 0.19.2 or later in the 0.19 series for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
 - Honor completed endpoint refusals across stream shutdown. Withdraw packet authority and reconnect after an undecodable map update.
 - Withdraw packet authority when control replaces the local node without affirmative machine approval. Keep processing the map stream while endpoint updates and diagnostic pings await replies.
+- Reclaim canceled authorization, local address and peer queries before growing their queues during a control outage.
 - Complete pending and future peer lookups against the empty table on terminal refusal. Keep waiting during interactive login.
 - Keep enrollment credentials out of registration diagnostics. Require unambiguous authorization and withdraw old packet authority before reporting a denial or a pending login.
 - Treat a missing node on the map endpoint as removal. Ignore messages from previous control connections across actor restarts. Withdraw packet authority without forcibly closing application sockets.
@@ -16,9 +24,10 @@ Require `etherparse` 0.19.2 or later in the 0.19 series for RUSTSEC-2026-0720 an
 - Reserve local and tailnet addresses against covering routes. Ignore unselected exit routes and deny ambiguous owners of the same prefix.
 - Replace the unbounded outgoing pipe and overlay queue with one bounded queue. The low-level overlay sender is now `OverlayTx`. Reject stale batches after a change in outbound authority.
 - Compare the queue generation across two publications with a second Shikaku rule.
+- Compare the reply lease decisions with two Shikaku rules, prove them with Kani, and check Rust 1.92 and the Kani proofs in CI.
 - The iqlusion fork uses iq-sanstun for WireGuard. The Rust SDK keeps its Device API, and the data plane now carries UDP and DERP origins into cookie processing.
 - Publish peer keys, accepted routes, local addresses, and tailnet filters in one update. Low-level users of `iq-ts-dataplane` now install a `NetworkMap` instead of editing the data plane's fields independently.
-- Scope packet filters, local identity and peer updates to one control stream. The runtime actors now accept session-tagged map updates internally in place of raw `StateUpdate` messages.
+- Scope packet filters, local identity and peer updates to one control stream. `Device` reports no identity from an earlier stream. The runtime actors now accept session-tagged map updates internally in place of raw `StateUpdate` messages.
 - Honor local and remote key expiry, including explicit expiry from control. Discard pending packets on loss of ownership or a change of lease, and recheck them before encryption.
 - Update established routes when the preferred path changes between direct UDP and DERP.
 - Check the Rust ownership and deadline predicate against a Shikaku policy in tests. The SDK's runtime dependencies exclude Shikaku.

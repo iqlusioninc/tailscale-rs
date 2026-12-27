@@ -116,6 +116,9 @@ are limited to 1 MiB. Approval also requires HTTP 200 on the map stream.
 The first usable map may arrive later.
 
 Registration establishes authority. The control stream maintains it.
+The runtime can use a map offline only if it has accounted for every
+complete authorization decision it received.
+
 When a map replaces the local `Node`, that record must include
 `MachineAuthorized: true`. Go omits the field for false. A delta without
 a local node leaves approval unchanged. Keepalives and changes to other
@@ -133,9 +136,18 @@ update or a diagnostic ping. Each stream allows one endpoint update and
 one ping in flight, each with a 30-second timeout. Further endpoint changes
 coalesce into the latest snapshot. Overlapping pings are skipped. A timeout
 or temporary error on an endpoint update leaves the stream running. A
-refusal takes precedence over any queued update. Retiring the stream cancels
-both requests. The actor tags results with its session identity so a
-replacement ignores old messages.
+refusal takes precedence over any queued update. Each endpoint task records
+its outcome on the stream before notifying the actor. When the stream ends,
+the actor cancels outstanding work and checks for an already received
+refusal before keeping an offline map. A replacement ignores old notices.
+
+An interrupted frame leaves the last complete map subject to its existing
+deadlines. A complete update that fails decoding could contain a revocation.
+The runtime withdraws packet authority and requests a fresh map. Peer
+lookups wait for that map, even after registration succeeds again.
+If decoding a peer field fails, the runtime checks local machine approval
+separately so an explicit denial still ends the login. Keepalives carry
+no map changes.
 
 Only the peer tracker installs maps. It starts empty after a restart and
 acknowledges each packet policy change. Peer lookups wait during interactive

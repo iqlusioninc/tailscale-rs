@@ -9,6 +9,7 @@ use kameo::{
     reply::DelegatedReply,
     supervision::RestartPolicy,
 };
+use tokio::sync::oneshot;
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, StateUpdate,
@@ -35,7 +36,7 @@ use crate::{PeerTracker, peer_tracker::MapCommand};
 #[derive(Clone, Debug)]
 pub(crate) struct MapUpdate {
     pub(crate) session: Arc<()>,
-    pub(crate) state: Result<Arc<StateUpdate>, expiry::MachineDenied>,
+    pub(crate) state: Result<Arc<StateUpdate>, expiry::MapFailure>,
 }
 
 fn map_updates(
@@ -52,16 +53,19 @@ fn map_updates(
 // therefore identifies neither a registration attempt nor its reader.
 // Give each on_start a fresh tag and keep it through the final EOF.
 type MapEvent = StreamMessage<MapUpdate, (), Arc<()>>;
+type MapReader = tokio::task::JoinHandle<
+    Result<futures::stream::BoxStream<'static, MapUpdate>, kameo::error::SendError<MapEvent>>,
+>;
 
 // Bound optional HTTP requests independently of the long-lived stream.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct ActiveMap {
     conn: HttpConn,
-    reader: tokio::task::AbortHandle,
+    reader: MapReader,
     // Never cancel a POST to send newer endpoints. Its response could
     // withdraw authority. Remember only that a newer snapshot is needed.
-    post: Option<AbortOnDropHandle<()>>,
+    post: Option<EndpointPost>,
     dirty: bool,
     ping: Option<AbortOnDropHandle<()>>,
 }
@@ -118,6 +122,22 @@ enum RegState {
     AuthKeyRejected,
 }
 
+async fn withdraw(
+    tracker: &ActorRef<PeerTracker>,
+    withdrawal: MapCommand,
+) -> Result<(), crate::Error> {
+    // Submit directly to the supervised tracker, waiting for capacity
+    // instead of forwarding through a second, nonblocking mailbox.
+    // A restart can drop an ask. Retrying an empty map is idempotent.
+    loop {
+        match tracker.ask(withdrawal.clone()).await {
+            Err(kameo::error::SendError::ActorStopped) => continue,
+            result => break result?,
+        }
+    }
+    Ok(())
+}
+
 impl RegState {
     // An explicit challenge or denial supersedes any offline map.
     // A connection error says nothing about a previously issued lease.
@@ -139,15 +159,7 @@ impl RegState {
             ),
             Failure::Unavailable => return Ok(()),
         };
-        // Submit directly to the supervised tracker, waiting for capacity
-        // instead of forwarding through a second, nonblocking mailbox.
-        // A restart can drop an ask. Retrying an empty map is idempotent.
-        loop {
-            match tracker.ask(withdrawal.clone()).await {
-                Err(kameo::error::SendError::ActorStopped) => continue,
-                result => break result?,
-            }
-        }
+        withdraw(tracker, withdrawal).await?;
         self.update(state, response);
         Ok(())
     }
@@ -209,9 +221,25 @@ struct RegisterResult {
     result: Result<HttpConn, Failure>,
 }
 
-struct EndpointResult {
+// The mailbox only wakes the actor. The active stream owns the decision,
+// including when EOF was queued first or the mailbox is full.
+struct EndpointReady {
     session: Arc<()>,
-    result: Result<(), Failure>,
+}
+
+struct EndpointPost {
+    task: AbortOnDropHandle<()>,
+    outcome: oneshot::Receiver<Result<(), Failure>>,
+}
+
+impl EndpointPost {
+    async fn finish(self) -> Result<(), Failure> {
+        // Abort requests that are still waiting for HTTP. The task sends
+        // its outcome synchronously after reading the status, before its
+        // next await. Cancellation cannot erase an already observed denial.
+        self.task.abort();
+        self.outcome.await.unwrap_or(Err(Failure::Unavailable))
+    }
 }
 
 impl kameo::Actor for ControlRunner {
@@ -491,30 +519,36 @@ impl ControlRunner {
             .map_request(&self.endpoints, false, &active.conn);
         let session = self.session.clone();
         let runner = ctx.actor_ref().downgrade();
-        active.post = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+        let (complete, outcome) = oneshot::channel();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let result = tokio::time::timeout(REQUEST_TIMEOUT, post)
                 .await
                 .unwrap_or(Err(Failure::Unavailable))
                 .map(drop);
-            if let Some(runner) = runner.upgrade() {
-                let _sent = runner.tell(EndpointResult { session, result }).await;
+            if complete.send(result).is_ok()
+                && let Some(runner) = runner.upgrade()
+            {
+                let _sent = runner.tell(EndpointReady { session }).await;
             }
-        })));
+        }));
+        active.post = Some(EndpointPost { task, outcome });
     }
 }
 
-impl Message<EndpointResult> for ControlRunner {
+impl Message<EndpointReady> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: EndpointResult, ctx: &mut Context<Self, ()>) {
+    async fn handle(&mut self, msg: EndpointReady, ctx: &mut Context<Self, ()>) {
         let RegState::Registered(active) = &mut self.state else {
             return;
         };
         if !Arc::ptr_eq(&self.session, &msg.session) {
             return;
         }
-        active.post = None;
-        match msg.result {
+        let Some(post) = active.post.take() else {
+            return;
+        };
+        match post.finish().await {
             // An unavailable endpoint POST says nothing about the map
             // stream. Do not interrupt it or extend any existing lease.
             Ok(()) | Err(Failure::Unavailable) => {
@@ -557,8 +591,7 @@ impl Message<RegisterResult> for ControlRunner {
         let stream = map_updates(self.session.clone(), reader);
         let reader = ctx
             .actor_ref()
-            .attach_stream(stream.boxed(), (), self.session.clone())
-            .abort_handle();
+            .attach_stream(stream.boxed(), (), self.session.clone());
         self.state.update(
             RegState::Registered(ActiveMap {
                 conn,
@@ -579,6 +612,35 @@ enum PendingNodeRequest {
     SelfNode(ReplySender<Option<Node>>),
 }
 
+enum StreamEnd {
+    Disconnected,
+    LostSync,
+}
+
+impl ControlRunner {
+    async fn end_stream(&mut self, reason: StreamEnd, ctx: &mut Context<Self, ()>) {
+        // EOF can overtake a queued endpoint notification. Check the
+        // completed status before retaining any offline authority.
+        if let RegState::Registered(active) = &mut self.state
+            && let Some(post) = active.post.take()
+            && let Err(Failure::Rejected) = post.finish().await
+        {
+            self.failed(Failure::Rejected, ctx).await;
+            return;
+        }
+        // A missed update invalidates the base for deltas. Wait for a
+        // fresh map without treating a decode error as a login refusal.
+        if matches!(reason, StreamEnd::LostSync)
+            && withdraw(&self.params.tracker, MapCommand::Withdraw)
+                .await
+                .is_err()
+        {
+            tracing::error!("failed to withdraw an undecodable map");
+        }
+        ctx.stop();
+    }
+}
+
 impl Message<MapEvent> for ControlRunner {
     type Reply = ();
 
@@ -589,7 +651,7 @@ impl Message<MapEvent> for ControlRunner {
         let update = match msg {
             StreamMessage::Next(update) if Arc::ptr_eq(&update.session, &self.session) => update,
             StreamMessage::Finished(session) if Arc::ptr_eq(&session, &self.session) => {
-                ctx.stop();
+                self.end_stream(StreamEnd::Disconnected, ctx).await;
                 return;
             }
             // The old reader may already have queued frames or EOF.
@@ -598,9 +660,16 @@ impl Message<MapEvent> for ControlRunner {
 
         // Reject the whole frame before publishing its addresses, peers,
         // or policy. Wait for the same withdrawal as a control refusal.
-        let Ok(msg) = &update.state else {
-            self.failed(Failure::Rejected, ctx).await;
-            return;
+        let msg = match &update.state {
+            Ok(msg) => msg,
+            Err(expiry::MapFailure::MachineDenied) => {
+                self.failed(Failure::Rejected, ctx).await;
+                return;
+            }
+            Err(expiry::MapFailure::LostSync) => {
+                self.end_stream(StreamEnd::LostSync, ctx).await;
+                return;
+            }
         };
 
         if self

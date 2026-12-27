@@ -6,6 +6,7 @@ Record breaking or significant changes here. All dates are UTC.
 
 Require `etherparse` 0.19.2 or later in the 0.19 series for RUSTSEC-2026-0720 and RUSTSEC-2026-0721.
 
+- Honor completed endpoint refusals across stream shutdown. Withdraw packet authority and reconnect after an undecodable map update.
 - Withdraw packet authority when control replaces the local node without affirmative machine approval. Keep processing the map stream while endpoint updates and diagnostic pings await replies.
 - Complete pending and future peer lookups against the empty table on terminal refusal. Keep waiting during interactive login.
 - Keep enrollment credentials out of registration diagnostics. Require unambiguous authorization and withdraw old packet authority before reporting a denial or a pending login.

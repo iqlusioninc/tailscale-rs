@@ -300,7 +300,7 @@ async fn terminal_refusal_resolves_peer_lookups() {
 
 async fn exercise_removal(check_lookups: bool) {
     use super::super::{
-        AuthResponse, AuthUrl, ControlRunner, EndpointResult, Followup, Ipv4, MapEvent,
+        AuthResponse, AuthUrl, ControlRunner, EndpointReady, Followup, Ipv4, MapEvent,
         RegisterResult, map_updates,
     };
     use crate::{Env, PeerTracker, Spawn, direct::NewEndpoints};
@@ -375,9 +375,8 @@ async fn exercise_removal(check_lookups: bool) {
         runner.ask(MapEvent::Next(frame.clone())).await.unwrap();
         runner.ask(MapEvent::Finished(old.clone())).await.unwrap();
         runner
-            .ask(EndpointResult {
+            .ask(EndpointReady {
                 session: old.clone(),
-                result: Err(Failure::Rejected),
             })
             .await
             .unwrap();
@@ -468,8 +467,32 @@ async fn endpoint_timeout_keeps_the_stream_and_flushes_latest_endpoints() {
     exercise_stream(Change::Timeout).await;
 }
 
+#[tokio::test]
+async fn eof_cannot_discard_a_completed_endpoint_refusal() {
+    exercise_stream(Change::EofAndReject).await;
+}
+
+#[tokio::test]
+async fn self_denial_survives_an_escaped_capability_in_a_peer_patch() {
+    exercise_stream(Change::EscapedPeer).await;
+}
+
+#[tokio::test]
+async fn unreadable_expiry_patch_requires_a_fresh_map() {
+    exercise_stream(Change::EscapedExpiry).await;
+}
+
+#[tokio::test]
+async fn eof_during_an_unanswered_post_preserves_the_existing_lease() {
+    exercise_stream(Change::EofOnly).await;
+}
+
 #[derive(Clone, Copy)]
 enum Change {
+    EofAndReject,
+    EofOnly,
+    EscapedPeer,
+    EscapedExpiry,
     RemovePeer,
     DenyDuringPost,
     DenyDuringPing,
@@ -486,6 +509,24 @@ async fn exercise_stream(change: Change) {
     use std::{sync::Arc, time::Duration};
     use tokio::sync::{Notify, mpsc, oneshot};
     use ts_control::{Endpoint, EndpointType};
+
+    // Model an actor that is still handling a message when two independent
+    // HTTP/2 streams complete. Both results are queued before it resumes.
+    struct FinishBoth(Arc<Notify>, oneshot::Sender<StatusCode>);
+    impl kameo::message::Message<FinishBoth> for ControlRunner {
+        type Reply = ();
+        async fn handle(&mut self, msg: FinishBoth, _: &mut kameo::message::Context<Self, ()>) {
+            let super::super::RegState::Registered(active) = &mut self.state else {
+                panic!()
+            };
+            // Joining the reader confirms that Kameo enqueued EOF.
+            // Only then let HTTP finish and queue the endpoint notice.
+            msg.0.notify_one();
+            drop((&mut active.reader).await.unwrap().unwrap());
+            msg.1.send(StatusCode::NOT_FOUND).unwrap();
+            (&mut active.post.as_mut().unwrap().task).await.unwrap();
+        }
+    }
 
     // Observe the committed deletion independently of the stalled HTTP/2 stream.
     #[derive(kameo::Actor)]
@@ -506,14 +547,19 @@ async fn exercise_stream(change: Change) {
     }
 
     fn data(v: serde_json::Value) -> Result<hyper::body::Frame<bytes::Bytes>, Infallible> {
-        let body = serde_json::to_vec(&v).unwrap();
+        // encoding/json escapes an ampersand in a string by default.
+        let body = serde_json::to_string(&v)
+            .unwrap()
+            .replace('&', r"\u0026")
+            .into_bytes();
         let mut frame = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
         frame.extend(body);
         Ok(hyper::body::Frame::data(frame.into()))
     }
     let env = Env::new(ts_keys::NodeState::generate());
     let node = env.keys.node_keys.public;
-    let remote = ts_keys::NodeKeyPair::random().public;
+    let remote_keys = ts_keys::NodeKeyPair::random();
+    let remote = remote_keys.public;
     let deleted = Arc::new(Notify::new());
     let watcher = Deletion::spawn(Deletion(deleted.clone()));
     env.subscribe::<Arc<PeerState>>(&watcher).await.unwrap();
@@ -521,12 +567,17 @@ async fn exercise_stream(change: Change) {
     // Give the test control over each outstanding HTTP response. Dropping
     // the server-side receiver also makes request cancellation observable.
     let (posts, mut replies) = mpsc::channel(3);
+    // After losing sync, hold back the new snapshot until we observe
+    // withdrawal. The supervisor uses the same test HTTP/2 connection.
+    let (restarted, mut snapshots) = mpsc::channel(1);
     let remove = Arc::new(Notify::new());
     let server = tokio::spawn({
         let remove = remove.clone();
+        let seen_stream = Arc::new(AtomicBool::new(false));
         async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let (posts, remove) = (posts.clone(), remove.clone());
+                let (seen_stream, restarted) = (seen_stream.clone(), restarted.clone());
                 async move {
                     let (parts, body) = req.into_parts();
                     let body = body.collect().await.unwrap().to_bytes();
@@ -546,6 +597,8 @@ async fn exercise_stream(change: Change) {
                             "Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"]},
                             "Peers":[{"ID":7,"Key":remote.to_string(),"StableID":"n7","Name":"a.example.",
                                        "Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"],"AllowedIPs":["100.64.0.1/32"]}]});
+                        initial["PacketFilter"] = json!([{"SrcIPs":["100.64.0.1"],"IPProto":[17],
+                            "DstPorts":[{"IP":"100.64.0.2","Ports":{"First":2022,"Last":2022}}]}]);
                         if matches!(change, Change::DenyDuringPing) {
                             // Base64 for GET /echo HTTP/1.1 followed by a blank line.
                             initial["PingRequest"] = json!({
@@ -554,7 +607,21 @@ async fn exercise_stream(change: Change) {
                             });
                         }
                         let next = match change {
-                            Change::RemovePeer | Change::RejectPost | Change::Timeout => {
+                            Change::EscapedExpiry => {
+                                json!({"PeersChangedPatch":[{"NodeID":7,"KeyExpiry":"1970-01-01T00:00:00Z",
+                                    "CapMap":{"https://example.org/cap?a=1&b=2":[]}}]})
+                            }
+                            Change::EscapedPeer => {
+                                let mut replacement = initial["Node"].clone();
+                                replacement["MachineAuthorized"] = json!(false);
+                                json!({"Node":replacement,"PeersChangedPatch":[{"NodeID":7,
+                                    "CapMap":{"https://example.org/cap?a=1&b=2":[]}}]})
+                            }
+                            Change::EofOnly
+                            | Change::EofAndReject
+                            | Change::RemovePeer
+                            | Change::RejectPost
+                            | Change::Timeout => {
                                 json!({"PeersRemoved":[7]})
                             }
                             Change::DenyDuringPost | Change::DenyDuringPing => {
@@ -566,12 +633,23 @@ async fn exercise_stream(change: Change) {
                                 json!({"Node":replacement})
                             }
                         };
-                        let updates = stream::once(async move { data(initial) })
-                            .chain(stream::once(async move {
-                                remove.notified().await;
-                                data(next)
-                            }))
-                            .chain(stream::pending());
+                        let rest = async move {
+                            remove.notified().await;
+                            if matches!(change, Change::EofOnly | Change::EofAndReject) {
+                                stream::empty().boxed()
+                            } else {
+                                stream::iter([data(next)]).chain(stream::pending()).boxed()
+                            }
+                        };
+                        let updates = stream::once(async move {
+                            if seen_stream.swap(true, Relaxed) {
+                                let (resume, wait) = oneshot::channel();
+                                restarted.send(resume).await.unwrap();
+                                wait.await.unwrap();
+                            }
+                            data(initial)
+                        })
+                        .chain(stream::once(rest).flatten());
                         Response::new(StreamBody::new(updates).boxed_unsync())
                     } else {
                         let (release, status) = oneshot::channel::<StatusCode>();
@@ -594,8 +672,10 @@ async fn exercise_stream(change: Change) {
     });
     let (core, _disco, _stun, _peers) =
         ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
-    let tracker = PeerTracker::spawn((env.clone(), Arc::new(core), 5.into()));
-    let runner = ControlRunner::spawn(Params {
+    let core = Arc::new(core);
+    let kv = env.kv_store().clone();
+    let tracker = PeerTracker::spawn((env.clone(), core.clone(), 5.into()));
+    let params = Params {
         connection: Some(ts_http_util::http2::connect(a).await.unwrap()),
         tracker: tracker.clone(),
         config: ts_control::Config {
@@ -604,7 +684,12 @@ async fn exercise_stream(change: Change) {
         },
         auth_key: None,
         env,
-    });
+    };
+    let runner = if matches!(change, Change::EscapedExpiry) {
+        ControlRunner::supervise(&watcher, params).spawn().await
+    } else {
+        ControlRunner::spawn(params)
+    };
     let deadline = if matches!(change, Change::Timeout) {
         super::super::REQUEST_TIMEOUT + Duration::from_secs(5)
     } else {
@@ -639,6 +724,87 @@ async fn exercise_stream(change: Change) {
         runner.ask(endpoints(4243)).await.unwrap();
         runner.ask(endpoints(4244)).await.unwrap();
 
+        if matches!(
+            change,
+            Change::EofAndReject | Change::EofOnly | Change::EscapedPeer | Change::EscapedExpiry
+        ) {
+            let id = *kv
+                .begin_ro_transaction(crate::peer_tracker::KV_OWNER)
+                .Peers
+                .into_iter()
+                .next()
+                .unwrap()
+                .0;
+            if matches!(change, Change::EofAndReject) {
+                runner.ask(FinishBoth(remove.clone(), reply)).await.unwrap();
+            } else {
+                remove.notify_one();
+            }
+            match change {
+                Change::EofOnly => assert!(matches!(
+                    runner.wait_for_shutdown_result().await,
+                    Ok(kameo::error::ActorStopReason::Normal)
+                )),
+                _ => deleted.notified().await,
+            }
+            let exchange = super::super::review::first_packet(
+                &core,
+                id,
+                remote_keys.clone(),
+                node,
+                false,
+                2022,
+            )
+            .await;
+            if matches!(change, Change::EofOnly) {
+                assert_eq!(exchange.unwrap().received.values().flatten().count(), 1);
+                assert!(tracker.ask(query()).await.unwrap().is_some());
+                return;
+            }
+
+            assert!(exchange.is_none(), "a fresh tunnel survived withdrawal");
+            assert!(
+                kv.begin_ro_transaction(crate::peer_tracker::KV_OWNER)
+                    .Peers
+                    .into_iter()
+                    .next()
+                    .is_none()
+            );
+            if matches!(change, Change::EscapedExpiry) {
+                // A new registration alone cannot restore the previous map.
+                // A queued lookup and packet delivery recover with a fresh one.
+                let resume = snapshots.recv().await.unwrap();
+                let pending = tracker.ask(query()).enqueue().await.unwrap();
+                resume.send(()).unwrap();
+                assert!(pending.await.unwrap().is_some());
+                let new_id = *kv
+                    .begin_ro_transaction(crate::peer_tracker::KV_OWNER)
+                    .Peers
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .0;
+                assert_ne!(id, new_id);
+                let recovered = super::super::review::first_packet(
+                    &core,
+                    new_id,
+                    remote_keys,
+                    node,
+                    false,
+                    2022,
+                )
+                .await
+                .unwrap();
+                assert_eq!(recovered.received.values().flatten().count(), 1);
+            } else {
+                assert!(tracker.ask(query()).await.unwrap().is_none());
+                assert_eq!(
+                    runner.ask(AuthUrl).await.unwrap(),
+                    AuthResponse::KeyRejected
+                );
+            }
+            return;
+        }
         if matches!(change, Change::RejectPost) {
             // No streamed deletion. The in-flight POST alone must retire
             // the map, even though a newer address is waiting to be sent.

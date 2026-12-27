@@ -10,27 +10,34 @@ use std::collections::{HashMap, HashSet};
 
 use futures::{Stream, StreamExt, stream};
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_control::{NodeId, PeerUpdate, StateUpdate};
 
 // Match the Go client's wire limit in control/controlclient/direct.go.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// A definitive refusal carries no data that could be installed as a map.
+/// Neither failure carries data that could be installed as a map.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MachineDenied;
+pub(crate) enum MapFailure {
+    MachineDenied,
+    LostSync,
+}
+
+use MapFailure::{LostSync, MachineDenied};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Marks<'a> {
+struct Marks<Peers, Patches> {
     keep_alive: Option<bool>,
     node: Option<Mark>,
-    peers: Option<Vec<Mark>>,
-    peers_changed: Option<Vec<Mark>>,
-    #[serde(borrow)]
-    peers_changed_patch: Option<Vec<ts_control_serde::PeerChange<'a>>>,
+    peers: Option<Peers>,
+    peers_changed: Option<Peers>,
+    peers_changed_patch: Option<Patches>,
 }
+
+type FullMarks<'a> = Marks<Vec<Mark>, Vec<ts_control_serde::PeerChange<'a>>>;
+type LocalMarks = Marks<IgnoredAny, IgnoredAny>;
 
 #[derive(Deserialize)]
 struct Mark {
@@ -42,7 +49,7 @@ struct Mark {
     machine_authorized: Option<bool>,
 }
 
-impl Marks<'_> {
+impl<Peers, Patches> Marks<Peers, Patches> {
     // A missing Node leaves the existing self record unchanged. When
     // control replaces it, Go's tailcfg.Node omits MachineAuthorized
     // for false. Only explicit approval on that replacement suffices.
@@ -54,7 +61,9 @@ impl Marks<'_> {
                 .as_ref()
                 .is_some_and(|node| node.machine_authorized != Some(true))
     }
+}
 
+impl FullMarks<'_> {
     fn apply(self, update: &mut StateUpdate, expired: &mut HashSet<NodeId>) {
         // tailcfg.MapResponse allows ping and browser requests on
         // keepalives, but never changes map state or expiry history.
@@ -136,9 +145,10 @@ impl Marks<'_> {
 /// Pair each update with its exact wire bytes. Never publish a partial frame.
 pub(super) fn map_stream(
     reader: impl AsyncRead + Unpin,
-) -> impl Stream<Item = Result<StateUpdate, MachineDenied>> {
-    let state = (reader, HashSet::new());
-    stream::unfold(state, async |(mut reader, mut expired)| {
+) -> impl Stream<Item = Result<StateUpdate, MapFailure>> {
+    let state = Some((reader, HashSet::new()));
+    stream::unfold(state, async |state| {
+        let (mut reader, mut expired) = state?;
         let len = reader.read_u32_le().await.ok()?;
         if len > MAX_FRAME {
             tracing::error!(len, "oversized control frame");
@@ -156,17 +166,36 @@ pub(super) fn map_stream(
         if n != len as usize {
             return None;
         }
-        let marks: Marks = serde_json::from_slice(&frame[4..]).ok()?;
-        // Discard the whole frame on denial. Even a decoding failure
-        // elsewhere in it cannot turn a known refusal into an outage.
+        let json = &frame[4..];
+        let marks = match serde_json::from_slice::<FullMarks>(json) {
+            Ok(marks) => marks,
+            Err(_) => {
+                // A peer field can fail typed decoding even in valid Go
+                // JSON. Check local approval independently on this slow path.
+                let error = match serde_json::from_slice::<LocalMarks>(json) {
+                    Ok(marks) if marks.keep_alive == Some(true) => return None,
+                    Ok(marks) if marks.machine_denied() => MachineDenied,
+                    _ => LostSync,
+                };
+                return Some((Err(error), None));
+            }
+        };
         if marks.machine_denied() {
-            return Some((Err(MachineDenied), (reader, expired)));
+            return Some((Err(MachineDenied), None));
         }
-        let mut state = std::pin::pin!(ts_control::client::map_stream(&frame[..]))
+        let Some(mut state) = std::pin::pin!(ts_control::client::map_stream(&frame[..]))
             .next()
-            .await?;
+            .await
+        else {
+            if marks.keep_alive == Some(true) {
+                return None;
+            }
+            // A complete update was lost, so the previous map is no
+            // longer a reliable base, even for offline use.
+            return Some((Err(LostSync), None));
+        };
         marks.apply(&mut state, &mut expired);
-        Some((Ok(state), (reader, expired)))
+        Some((Ok(state), Some((reader, expired))))
     })
 }
 
@@ -189,9 +218,8 @@ mod tests {
         bytes.extend(frame(r#"{"KeepAlive":true,"Node":{"ID":1}}"#));
         bytes.extend(frame(r#"{"Node":null}"#));
         bytes.extend(frame(r#"{"Node":{"ID":1,"MachineAuthorized":false}}"#));
-        bytes.extend(frame(
-            r#"{"Node":{"ID":1,"KeyExpiry":"2099-01-01T00:00:00Z"}}"#,
-        ));
+        // A subsequent frame on this stream cannot reinstate approval.
+        bytes.extend(frame(r#"{"Node":{"ID":1,"MachineAuthorized":true}}"#));
 
         let mut updates = std::pin::pin!(map_stream(&bytes[..]));
         let first = updates.next().await.unwrap().unwrap();
@@ -200,16 +228,14 @@ mod tests {
             let delta = updates.next().await.unwrap().unwrap();
             assert!(delta.node.is_none());
         }
-        // Machine approval and the key deadline are separate decisions.
-        for _ in 0..2 {
-            assert!(matches!(updates.next().await, Some(Err(MachineDenied))));
-        }
+        assert!(matches!(updates.next().await, Some(Err(MachineDenied))));
         assert!(updates.next().await.is_none());
     }
 
     #[tokio::test]
-    async fn unapproved_node_with_an_undecodable_map_can_only_withdraw() {
+    async fn missing_approval_overrides_a_future_deadline_or_an_invalid_peer() {
         for bytes in [
+            frame(r#"{"Node":{"ID":1,"KeyExpiry":"2099-01-01T00:00:00Z"}}"#),
             frame(r#"{"Node":{"ID":1,"MachineAuthorized":null},"Peers":[{"ID":7}]}"#),
             frame(r#"{"Node":{"ID":1},"Peers":[{"ID":7,"KeyExpiry":"invalid"}]}"#),
         ] {
@@ -356,15 +382,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incomplete_or_invalid_frames_end_the_stream() {
+    async fn interrupted_frames_and_bad_keepalives_do_not_revoke() {
         let mut truncated = frame(r#"{"Peers":[]}"#);
         truncated.pop();
         for bytes in [
             truncated,
             (MAX_FRAME + 1).to_le_bytes().to_vec(),
-            frame(r#"{"Node":{"MachineAuthorized":false}}"#),
-            frame(r#"{"Peers":[{"ID":1,"Expired":"true"}]}"#),
-            frame(r#"{"Peers":[{"ID":1,"KeyExpiry":"invalid"}]}"#),
+            frame(r#"{"KeepAlive":true,"Peers":[{"ID":7,"Expired":"bad"}]}"#),
+            frame(r#"{"KeepAlive":true,"Peers":[{"ID":7,"KeyExpiry":"bad"}]}"#),
         ] {
             assert!(
                 std::pin::pin!(map_stream(&bytes[..]))
@@ -372,6 +397,23 @@ mod tests {
                     .await
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn undecodable_complete_frames_invalidate_the_delta_base() {
+        for mut bytes in [
+            frame(r#"{"Node":{"MachineAuthorized":false}}"#),
+            frame(r#"{"Peers":[{"ID":1,"Expired":"true"}]}"#),
+            frame(r#"{"Peers":[{"ID":1,"KeyExpiry":"invalid"}]}"#),
+            frame(
+                r#"{"PeersChangedPatch":[{"NodeID":7,"KeyExpiry":"1970-01-01T00:00:00Z","CapMap":{"https://example.org/a?b=1\u0026c=2":[]}}]}"#,
+            ),
+        ] {
+            bytes.extend(frame(r#"{"PeersRemoved":[8]}"#));
+            let mut stream = std::pin::pin!(map_stream(&bytes[..]));
+            assert!(matches!(stream.next().await, Some(Err(LostSync))));
+            assert!(stream.next().await.is_none());
         }
     }
 }

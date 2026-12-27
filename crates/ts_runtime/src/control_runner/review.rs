@@ -165,7 +165,10 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
                 replacement = Some(update);
                 continue;
             }
-            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
+            tracker
+                .ask(super::MapCommand::Apply(update, None))
+                .await
+                .unwrap();
             // Remember the original path even if a later frame on
             // this same stream removes the peer before the handshake.
             let txn = env
@@ -181,7 +184,7 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
 
     if let Some(failure) = reconnect {
         use super::{Failure, RegState};
-        let offline = matches!(failure, Failure::Unavailable);
+        let offline = matches!(failure, Failure::Unavailable(_));
         let interactive = matches!(failure, Failure::Pending(_));
         let mut state = RegState::NotRegistered {
             pending_auth_requests: Vec::new(),
@@ -207,7 +210,7 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         wire.extend(frame);
         let mut stream = std::pin::pin!(super::map_updates(Arc::new(()), &wire[..]));
         tracker
-            .ask(super::MapCommand::Apply(stream.next().await.unwrap()))
+            .ask(super::MapCommand::Apply(stream.next().await.unwrap(), None))
             .await
             .unwrap();
         let txn = env
@@ -238,7 +241,10 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
             [1]
         );
         if let Some(update) = replacement {
-            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
+            tracker
+                .ask(super::MapCommand::Apply(update, None))
+                .await
+                .unwrap();
         } else if let Some(failure) = established {
             let mut state = super::RegState::NotRegistered {
                 pending_auth_requests: Vec::new(),
@@ -475,7 +481,13 @@ async fn registration_refusal_withdraws_the_previous_map() {
             );
         }
         assert_eq!(
-            deliver(false, 1, relay, Change::Reconnect(Failure::Unavailable)).await,
+            deliver(
+                false,
+                1,
+                relay,
+                Change::Reconnect(Failure::Unavailable(None))
+            )
+            .await,
             [1]
         );
     }
@@ -488,9 +500,9 @@ async fn established_tunnel_tracks_the_registration_decision() {
         for failure in [
             Failure::Rejected,
             Failure::Pending("https://invalid.invalid/login".parse().unwrap()),
-            Failure::Unavailable,
+            Failure::Unavailable(None),
         ] {
-            let offline = matches!(failure, Failure::Unavailable);
+            let offline = matches!(failure, Failure::Unavailable(_));
             let packets = deliver(false, 1, relay, Change::Established(failure)).await;
             assert_eq!(packets, if offline { vec![1] } else { vec![] });
         }

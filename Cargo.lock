@@ -1876,6 +1876,7 @@ dependencies = [
  "iq-ts-tunnel",
  "itertools 0.15.0",
  "jiff 1.1.0",
+ "lru",
  "shikaku",
  "tokio",
  "tracing",
@@ -1891,6 +1892,7 @@ dependencies = [
 name = "iq-ts-runtime"
 version = "0.8.1"
 dependencies = [
+ "bumpalo",
  "bytes",
  "futures",
  "futures-util",

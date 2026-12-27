@@ -1,0 +1,57 @@
+// Does sending a packet leave its flow with a lease?
+struct Timestamp(u64);
+
+struct Lease {
+    held: bool,
+    until: Timestamp,
+}
+
+struct Segment {
+    tcp: bool,
+    syn: bool,
+    ack: bool,
+    rst: bool,
+    udp: bool,
+    served: bool,
+    echo_request: bool,
+    now: Timestamp,
+}
+
+predicate live(lease: Lease, segment: Segment) {
+    require lease.held;
+    require segment.now < lease.until;
+}
+
+predicate connects(segment: Segment) {
+    require segment.tcp;
+    require segment.syn;
+    require !segment.ack;
+}
+
+// A datagram from a port which serves the peer may be an answer to it.
+predicate asks(segment: Segment) {
+    require segment.udp;
+    require !segment.served;
+}
+
+predicate requests(segment: Segment) {
+    require connects(segment) || asks(segment) || segment.echo_request;
+}
+
+predicate leased(lease: Lease, segment: Segment) {
+    require !segment.rst;
+    require requests(segment) || live(lease, segment);
+}
+
+entry leased {
+    lease.held = flag:0;
+    segment.tcp = flag:1;
+    segment.syn = flag:2;
+    segment.ack = flag:3;
+    segment.rst = flag:4;
+    segment.udp = flag:5;
+    segment.served = flag:6;
+    segment.echo_request = flag:7;
+    lease.until = word:0;
+    segment.now = word:1;
+}

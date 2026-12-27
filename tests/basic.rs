@@ -13,6 +13,27 @@ use tokio::{
 
 const NET_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[tokio::test]
+async fn startup_and_shutdown_do_not_depend_on_control() {
+    // The listener is dropped at once, so connections are refused.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config = Config {
+        control_server_url: format!("http://{address}/").parse().unwrap(),
+        ..Default::default()
+    };
+    timeout(Duration::from_secs(10), async move {
+        let dev = Device::new(&config, None).await.unwrap();
+        // Outlast several connection attempts.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        dev.shutdown(Some(Duration::from_secs(5))).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 #[ignore = "requires a test tailnet and TS_RS_TEST_AUTHKEY"]

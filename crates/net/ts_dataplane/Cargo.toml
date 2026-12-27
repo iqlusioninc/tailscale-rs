@@ -32,6 +32,7 @@ bitrs = "0.11"
 itertools.workspace = true
 ipnet.workspace = true
 jiff = { workspace = true, features = ["std"] }
+lru = "0.18"
 
 # Required dependencies for the async_tokio feature.
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }

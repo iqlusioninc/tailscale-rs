@@ -211,6 +211,18 @@ impl Endpoint {
         now: Instant,
         packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
     ) -> SendResult {
+        self.send_with(now, packets, |_, _| {})
+    }
+
+    /// [`Endpoint::send`], passing each packet which is encrypted to `sealed`.
+    /// A packet which waits for a handshake is passed when it is released, by
+    /// [`Endpoint::recv_with_policy`], and never if it is discarded first.
+    pub fn send_with(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+        mut sealed: impl FnMut(PeerId, &PacketMut),
+    ) -> SendResult {
         let now = self.clock.advance(now);
         let mut out = SendResult::default();
         for (id, batch) in packets {
@@ -218,7 +230,7 @@ impl Endpoint {
                 continue;
             }
             let peer = self.peers.get_mut(&id).expect("prepared peer");
-            peer.send(now, batch, &mut out.to_peers);
+            peer.send(now, batch, &mut out.to_peers, &mut sealed);
             peer.schedule(&mut self.deadlines);
         }
         out
@@ -232,17 +244,19 @@ impl Endpoint {
         source: Source,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
-        self.recv_with_policy(now, source, packets, |_, _| true)
+        self.recv_with_policy(now, source, packets, |_, _| true, |_, _| {})
     }
 
     /// Process a batch and ask the overlay owner to approve each pending
-    /// packet immediately before releasing it to its original peer.
+    /// packet immediately before releasing it to its original peer. Each one
+    /// released and encrypted is passed to `sealed`.
     pub fn recv_with_policy(
         &mut self,
         now: Instant,
         source: Source,
         packets: impl IntoIterator<Item = PacketMut>,
         release: impl Fn(PeerId, &PacketMut) -> bool,
+        mut sealed: impl FnMut(PeerId, &PacketMut),
     ) -> RecvResult {
         let now = self.clock.advance(now);
         let mut out = RecvResult::default();
@@ -294,7 +308,10 @@ impl Endpoint {
             }
 
             let peer = self.peers.get_mut(&id).expect("prepared peer");
-            if peer.receive(now, msg, packet, &mut out, &release).is_ok() {
+            if peer
+                .receive(now, msg, packet, &mut out, &release, &mut sealed)
+                .is_ok()
+            {
                 peer.drain_events(&mut out.to_peers);
                 peer.schedule(&mut self.deadlines);
             }
@@ -374,7 +391,13 @@ impl Peer {
         }
     }
 
-    fn send(&mut self, now: Timestamp, packets: Vec<PacketMut>, out: &mut Packets) {
+    fn send(
+        &mut self,
+        now: Timestamp,
+        packets: Vec<PacketMut>,
+        out: &mut Packets,
+        sealed: &mut impl FnMut(PeerId, &PacketMut),
+    ) {
         let Some(count) = NonZeroUsize::new(packets.len()) else {
             return;
         };
@@ -406,6 +429,9 @@ impl Peer {
             .zip(&mut buffers)
             .map(|(p, b)| (p.as_ref(), b.as_mut()));
         if pending.encrypt(input).all(|result| result.is_ok()) {
+            for packet in &packets {
+                sealed(id, packet);
+            }
             out.entry(id).or_default().extend(buffers);
         }
     }
@@ -417,6 +443,7 @@ impl Peer {
         packet: PacketMut,
         out: &mut RecvResult,
         release: &impl Fn(PeerId, &PacketMut) -> bool,
+        sealed: &mut impl FnMut(PeerId, &PacketMut),
     ) -> Result<(), sanstun::Error> {
         let id = self.config.id;
         match msg {
@@ -452,7 +479,7 @@ impl Peer {
         if !self.queue.is_empty() {
             self.queue.retain(|packet| release(id, packet));
             let batch = self.queue.drain();
-            self.send(now, batch, &mut out.to_peers);
+            self.send(now, batch, &mut out.to_peers, sealed);
         }
         Ok(())
     }

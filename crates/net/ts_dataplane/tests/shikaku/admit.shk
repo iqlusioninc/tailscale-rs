@@ -1,0 +1,40 @@
+// May a packet from a peer spend the lease its flow holds? The data plane
+// has already checked that the peer owns the source address.
+struct Timestamp(u64);
+
+struct Lease {
+    held: bool,
+    until: Timestamp,
+}
+
+struct Packet {
+    syn: bool,
+    ack: bool,
+    echo_request: bool,
+    now: Timestamp,
+}
+
+predicate live(lease: Lease, packet: Packet) {
+    require lease.held;
+    require packet.now < lease.until;
+}
+
+// A bare SYN or an echo request begins an exchange, which only policy permits.
+predicate continues(packet: Packet) {
+    require !packet.syn || packet.ack;
+    require !packet.echo_request;
+}
+
+predicate admits(lease: Lease, packet: Packet) {
+    require live(lease, packet);
+    require continues(packet);
+}
+
+entry admits {
+    lease.held = flag:0;
+    packet.syn = flag:1;
+    packet.ack = flag:2;
+    packet.echo_request = flag:3;
+    lease.until = word:0;
+    packet.now = word:1;
+}

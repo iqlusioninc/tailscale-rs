@@ -117,6 +117,13 @@ impl Pair {
             .unwrap()
     }
 
+    /// Send over a fresh handshake and complete it, so the batch is encrypted.
+    fn open(&mut self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        let hello = self.send(packets);
+        let response = self.answer(hello);
+        self.finish(response)
+    }
+
     fn receive(&mut self, packets: Vec<PacketMut>) -> InboundResult {
         let (id, ep) = self.receiver.ur_out.table[&ALICE].clone();
         self.receiver.process_inbound(id, &ep, packets)
@@ -551,4 +558,310 @@ fn ipv6_fragment_headers_cannot_reach_the_overlay() {
     let response = pair.answer(hello);
     let data = pair.finish(response);
     assert_eq!(pair.receive(data).to_local[&5.into()], [allowed]);
+}
+
+#[test]
+fn a_reply_to_an_outbound_flow_passes_the_filter() {
+    let mut pair = Pair::new();
+    let hello = pair.send(vec![packet(1, 2022)]);
+    let answer = pair.answer(hello);
+    let data = pair.finish(answer);
+    assert!(!pair.receive(data).to_local.is_empty());
+
+    // Alice's rules name port 2022 only. Her request came from port 12345.
+    let datagram = |to| {
+        let mut bytes = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 2], [100, 64, 0, 1], 64)
+            .udp(2022, to)
+            .write(&mut bytes, b"reply")
+            .unwrap();
+        PacketMut::from(bytes)
+    };
+    let sent = pair
+        .receiver
+        .process_outbound(vec![datagram(12345), datagram(12346)]);
+    let wire: Vec<_> = sent.to_peers.into_values().flatten().collect();
+    let (id, ep) = pair.sender.ur_out.table[&BOB].clone();
+    let back = pair.sender.process_inbound(id, &ep, wire);
+    assert_eq!(back.to_local[&5.into()], [datagram(12345)]);
+}
+
+#[test]
+fn answering_a_peer_does_not_outlive_its_rule() {
+    let mut pair = Pair::new();
+    let hello = pair.send(vec![packet(1, 2022)]);
+    let answer = pair.answer(hello);
+    let data = pair.finish(answer);
+    assert!(!pair.receive(data).to_local.is_empty());
+
+    let answer = |pair: &mut Pair| {
+        let mut bytes = Vec::new();
+        etherparse::PacketBuilder::ipv4([100, 64, 0, 2], [100, 64, 0, 1], 64)
+            .udp(2022, 12345)
+            .write(&mut bytes, b"reply")
+            .unwrap();
+        let sent = pair.receiver.process_outbound(vec![bytes.into()]);
+        assert!(!sent.to_peers.is_empty());
+    };
+    answer(&mut pair);
+
+    let mut map = receiver_map(pair.alice, 1, None, None);
+    map.filter = Arc::new(ts_packetfilter::DropAllFilter);
+    pair.receiver.install(map);
+    // A reply already on its way, or one the service sends unprompted.
+    answer(&mut pair);
+
+    let again = pair.send(vec![packet(1, 2022)]);
+    assert!(pair.receive(again).to_local.is_empty());
+}
+
+fn datagram(from: [u8; 4], source: u16, to: [u8; 4], destination: u16) -> PacketMut {
+    let mut bytes = Vec::new();
+    etherparse::PacketBuilder::ipv4(from, to, 64)
+        .udp(source, destination)
+        .write(&mut bytes, b"reply")
+        .unwrap();
+    bytes.into()
+}
+
+/// Whether Alice would take Bob's answer to the request `packet(1, 2022)`.
+fn holds_lease_at(pair: &Pair, now: u64) -> bool {
+    let answer = datagram([100, 64, 0, 2], 2022, [100, 64, 0, 1], 12345);
+    let answer = etherparse::SlicedPacket::from_ip(answer.as_ref()).unwrap();
+    pair.sender.flows.admits(BOB, &answer, now)
+}
+
+#[test]
+fn a_reply_lease_ends_with_what_it_was_opened_under() {
+    let end = Timestamp::constant(4_102_444_800, 0);
+    let original = |bob| sender_map(bob, true, None, Some(end));
+    let without_local = |bob| {
+        let mut map = NetworkMap::new([host(3)], 5.into(), None, Arc::new(Service));
+        map.add_peer(BOB, bob, Some(end), [host(2)]);
+        map
+    };
+    let withdrawn: [&dyn Fn(NodePublicKey) -> NetworkMap; 5] = [
+        &|bob| sender_map(bob, false, None, Some(end)),
+        &|_| sender_map(NodePublicKey::random(), true, None, Some(end)),
+        &without_local,
+        &|bob| sender_map(bob, true, None, Some(Timestamp::UNIX_EPOCH)),
+        &|_| NetworkMap::new([host(1)], 5.into(), None, Arc::new(Service)),
+    ];
+    for change in withdrawn {
+        let mut pair = Pair::new();
+        pair.sender.install(original(pair.bob));
+        pair.open(vec![packet(1, 2022)]);
+        // Neither an identical map nor a new filter retires it.
+        pair.sender.install(original(pair.bob));
+        let mut filtered = original(pair.bob);
+        filtered.filter = Arc::new(ts_packetfilter::DropAllFilter);
+        pair.sender.install(filtered);
+        assert!(holds_lease_at(&pair, pair.sender.clock.now()));
+
+        pair.sender.install(change(pair.bob));
+        assert!(!holds_lease_at(&pair, pair.sender.clock.now()));
+        // Restoring what was withdrawn does not restore the lease.
+        pair.sender.install(original(pair.bob));
+        assert!(!holds_lease_at(&pair, pair.sender.clock.now()));
+    }
+
+    // A node's deadline retires the lease, so renewing the node afterwards
+    // cannot revive it. The deadline is well inside the lease's own lifetime.
+    let soon = Timestamp::now() + Duration::from_secs(60);
+    let at = u64::try_from(soon.as_nanosecond()).unwrap();
+    let mut pair = Pair::new();
+    pair.sender
+        .install(sender_map(pair.bob, true, None, Some(soon)));
+    pair.open(vec![packet(1, 2022)]);
+    pair.sender.expire(at - 1);
+    assert!(holds_lease_at(&pair, at - 1));
+    pair.sender.expire(at);
+    pair.sender.install(sender_map(pair.bob, true, None, None));
+    assert!(!holds_lease_at(&pair, at));
+}
+
+#[test]
+fn an_answer_stays_an_answer_across_key_and_route_changes() {
+    let mut pair = Pair::new();
+    let hello = pair.send(vec![packet(1, 2022)]);
+    let response = pair.answer(hello);
+    let data = pair.finish(response);
+    // Bob's policy admits Alice to port 2022.
+    assert!(!pair.receive(data).to_local.is_empty());
+
+    // Whether Bob would take Alice's datagram to `port` as a reply.
+    let lease = |pair: &mut Pair, port| {
+        let ours = datagram([100, 64, 0, 2], port, [100, 64, 0, 1], 12345);
+        let sent = pair.receiver.process_outbound(vec![ours]);
+        // A new key or route means a new session: complete its handshake.
+        let (id, ep) = pair.sender.ur_out.table[&BOB].clone();
+        let wire = sent.to_peers.into_values().flatten();
+        let answer = pair.sender.process_inbound(id, &ep, wire);
+        let (id, ep) = pair.receiver.ur_out.table[&ALICE].clone();
+        let wire = answer.to_peers.into_values().flatten();
+        pair.receiver.process_inbound(id, &ep, wire);
+        let theirs = datagram([100, 64, 0, 1], 12345, [100, 64, 0, 2], port);
+        let theirs = etherparse::SlicedPacket::from_ip(theirs.as_ref()).unwrap();
+        pair.receiver
+            .flows
+            .admits(ALICE, &theirs, pair.receiver.clock.now())
+    };
+    for interim in [
+        receiver_map(NodePublicKey::random(), 1, None, None),
+        receiver_map(pair.alice, 3, None, None),
+    ] {
+        pair.receiver.install(interim);
+        pair.receiver
+            .install(receiver_map(pair.alice, 1, None, None));
+        assert!(!lease(&mut pair, 2022));
+        assert!(lease(&mut pair, 2023));
+    }
+}
+
+#[test]
+fn an_evicted_request_cannot_authorize_a_reply() {
+    let mut pair = Pair::new();
+    let mut map = sender_map(pair.bob, true, None, None);
+    map.filter = Arc::new(ts_packetfilter::DropAllFilter);
+    pair.sender.install(map);
+
+    let request = |port| datagram([100, 64, 0, 1], port, [100, 64, 0, 2], 2022);
+    let reply = |port| datagram([100, 64, 0, 2], 2022, [100, 64, 0, 1], port);
+
+    // Hold the handshake response and fill Alice's 32-packet queue using
+    // one packet per batch, as the SDK does. Only the first request is lost.
+    let hello = pair.send(vec![request(12345)]);
+    let answer = pair.answer(hello);
+    for _ in 0..32 {
+        pair.sender.process_outbound(vec![request(12346)]);
+    }
+    let data = pair.finish(answer);
+    assert_eq!(
+        pair.receive(data).to_local[&5.into()],
+        vec![request(12346); 32]
+    );
+
+    // Bob knows both ports. One request was encrypted, the other never was.
+    let sent = pair
+        .receiver
+        .process_outbound(vec![reply(12345), reply(12346)]);
+    let (id, ep) = pair.sender.ur_out.table[&BOB].clone();
+    let result = pair
+        .sender
+        .process_inbound(id, &ep, sent.to_peers.into_values().flatten());
+    let ports: Vec<_> = result.to_local[&5.into()]
+        .iter()
+        .map(|p| u16::from_be_bytes([p[22], p[23]]))
+        .collect();
+    assert_eq!(ports, [12346]);
+}
+
+#[test]
+fn a_waiting_request_grants_only_once_encrypted() {
+    for withdrawn in [false, true] {
+        let mut pair = Pair::new();
+        let hello = pair.send(vec![packet(1, 2022)]);
+        assert!(!holds_lease_at(&pair, pair.sender.clock.now()));
+        if withdrawn {
+            // Policy discards the waiting request. Restoring the route cannot
+            // bring it back.
+            pair.sender.install(sender_map(pair.bob, false, None, None));
+            pair.sender.install(sender_map(pair.bob, true, None, None));
+        }
+        let response = pair.answer(hello);
+        pair.finish(response);
+        assert_eq!(holds_lease_at(&pair, pair.sender.clock.now()), !withdrawn);
+    }
+}
+
+#[test]
+fn a_reset_ends_its_lease_while_still_waiting() {
+    let segment = |from, source, to, destination, reset: bool| {
+        let builder =
+            etherparse::PacketBuilder::ipv4(from, to, 64).tcp(source, destination, 0, 1024);
+        let builder = if reset { builder.rst() } else { builder.syn() };
+        let mut bytes = Vec::new();
+        builder.write(&mut bytes, b"").unwrap();
+        PacketMut::from(bytes)
+    };
+    let (alice, bob) = ([100, 64, 0, 1], [100, 64, 0, 2]);
+    let answer = segment(bob, 22, alice, 4000, true);
+    let answer = etherparse::SlicedPacket::from_ip(answer.as_ref()).unwrap();
+
+    // A lease held while no session can carry the reset.
+    let mut pair = Pair::new();
+    let now = pair.sender.clock.now();
+    pair.sender
+        .flows
+        .sealed(BOB, segment(alice, 4000, bob, 22, false).as_ref(), now);
+    assert!(pair.sender.flows.admits(BOB, &answer, now));
+
+    // Only the handshake leaves.
+    pair.send(vec![segment(alice, 4000, bob, 22, true)]);
+    assert!(!pair.sender.flows.admits(BOB, &answer, now));
+}
+
+/// Alice's datagrams are already in flight when Bob queues the reverse
+/// request on his unconfirmed session. Confirm with the first datagram or
+/// with the empty confirmation immediately preceding it in the same batch.
+fn confirm_with_queued_request(pair: &mut Pair, keep_empty: bool) -> InboundResult {
+    let mut wire = pair.open(vec![packet(1, 2022); 2]);
+    assert_eq!(wire.len(), 3);
+    if !keep_empty {
+        assert_eq!(wire.remove(0).len(), 32);
+    }
+    let queued = datagram([100, 64, 0, 2], 2022, [100, 64, 0, 1], 12345);
+    pair.receiver.process_outbound(vec![queued]);
+    let incoming = packet(1, 2022);
+    let parsed = etherparse::SlicedPacket::from_ip(incoming.as_ref()).unwrap();
+    assert!(
+        !pair
+            .receiver
+            .flows
+            .admits(ALICE, &parsed, pair.receiver.clock.now())
+    );
+    pair.receive(wire)
+}
+
+#[test]
+fn a_confirming_datagram_cannot_authorize_its_own_batch() {
+    for keep_empty in [false, true] {
+        let mut pair = Pair::new();
+        let mut map = receiver_map(pair.alice, 1, None, None);
+        map.filter = Arc::new(ts_packetfilter::DropAllFilter);
+        pair.receiver.install(map);
+
+        let first = confirm_with_queued_request(&mut pair, keep_empty);
+        assert!(
+            first.to_local.is_empty(),
+            "in-flight datagram was delivered"
+        );
+
+        // Bob did send his request. A later reply now gets through.
+        let (id, ep) = pair.sender.ur_out.table[&BOB].clone();
+        let sent = pair
+            .sender
+            .process_inbound(id, &ep, first.to_peers.into_values().flatten());
+        assert_eq!(
+            sent.to_local[&5.into()],
+            [datagram([100, 64, 0, 2], 2022, [100, 64, 0, 1], 12345)]
+        );
+        let later = pair.send(vec![packet(1, 2022)]);
+        assert_eq!(pair.receive(later).to_local[&5.into()], [packet(1, 2022)]);
+    }
+}
+
+#[test]
+fn policy_admission_marks_the_port_before_publishing_the_queue() {
+    let mut pair = Pair::new();
+    let first = confirm_with_queued_request(&mut pair, false);
+    assert_eq!(first.to_local[&5.into()], vec![packet(1, 2022); 2]);
+    assert!(!first.to_peers.is_empty());
+    // Policy admitted Alice to port 2022. Releasing Bob's datagram from
+    // that port must not let Alice keep sending after policy is withdrawn.
+    let mut map = receiver_map(pair.alice, 1, None, None);
+    map.filter = Arc::new(ts_packetfilter::DropAllFilter);
+    pair.receiver.install(map);
+    let later = pair.send(vec![packet(1, 2022)]);
+    assert!(pair.receive(later).to_local.is_empty());
 }

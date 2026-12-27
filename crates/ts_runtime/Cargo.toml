@@ -37,6 +37,7 @@ ts_derp.workspace = true
 ts_util.workspace = true
 
 # Unconditionally required dependencies.
+bumpalo.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 ipnet.workspace = true
@@ -66,6 +67,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 log = "0.4"
 tracing = { workspace = true, features = ["log-always"] }
 itertools.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-test = "0.4"
 
 [features]

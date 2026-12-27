@@ -16,12 +16,14 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 #[cfg(feature = "async_tokio")]
 pub mod async_tokio;
+mod flows;
 #[cfg(feature = "async_tokio")]
 mod generation;
 mod network_map;
 pub mod overlay_router;
 mod packet_ident;
 mod permit;
+mod reply;
 #[cfg(test)]
 mod tests;
 pub mod underlay_router;
@@ -51,6 +53,7 @@ pub struct DataPlane {
     outbound_generation: generation::Generation,
     clock: network_map::Clock,
     expiries: BTreeSet<(u64, PeerId)>,
+    flows: flows::Flows,
 
     /// Outbound underlay router.
     pub ur_out: underlay_router::outbound::Router,
@@ -80,6 +83,7 @@ impl DataPlane {
             map: NetworkMap::new([], 0.into(), None, Arc::new(ts_packetfilter::DropAllFilter)),
             clock: network_map::Clock::new(),
             expiries: Default::default(),
+            flows: Default::default(),
             ur_out: Default::default(),
             events: Default::default(),
             active_peers: Default::default(),
@@ -114,7 +118,8 @@ impl DataPlane {
             .routes
             .route(packets.into_iter().filter(|pkt| self.map.owns_source(pkt)));
 
-        self.expire(self.clock.now());
+        let tick = self.clock.now();
+        self.expire(tick);
         let now = Instant::now();
 
         let to_wireguard = to_wireguard
@@ -122,14 +127,22 @@ impl DataPlane {
             .filter_map(|(id, packets)| {
                 let tunnel = ts_tunnel::PeerId(id.0);
                 self.wireguard.peer_key(tunnel)?;
+                for packet in &packets {
+                    self.flows.submitted(id, packet.as_ref());
+                }
                 self.active_peers.insert(id, now);
                 Some((tunnel, packets))
             })
             .collect::<Vec<_>>();
 
+        // A lease begins only here, or when a waiting packet is released.
         let ts_tunnel::SendResult {
             to_peers: encrypted,
-        } = self.wireguard.send(Instant::now(), to_wireguard);
+        } = self
+            .wireguard
+            .send_with(Instant::now(), to_wireguard, |id, packet| {
+                self.flows.sealed(PeerId(id.0), packet.as_ref(), tick)
+            });
 
         let to_peers = self
             .ur_out
@@ -176,21 +189,69 @@ impl DataPlane {
             .as_udp()
             .map(Source::Udp)
             .or_else(|| sender.as_derp().map(Source::Derp));
-        let ts_tunnel::RecvResult {
-            to_local,
-            to_peers,
-            to_source,
-        } = match source {
+        let (to_local, to_peers, to_source) = match source {
             Some(source) if !wireguard.is_empty() => {
-                self.expire(self.clock.now());
-                self.wireguard
-                    .recv_with_policy(Instant::now(), source, wireguard, |id, pkt| {
-                        self.map.release(PeerId(id.0), pkt, self.clock.now())
-                    })
+                let tick = self.clock.now();
+                self.expire(tick);
+                reply::receive_batch(
+                    &mut self.flows,
+                    || {
+                        // Keep only the parsed flow and header of each released request.
+                        let mut seals = Vec::new();
+                        let received = self.wireguard.recv_with_policy(
+                            Instant::now(),
+                            source,
+                            wireguard,
+                            |id, pkt| self.map.release(PeerId(id.0), pkt, self.clock.now()),
+                            |id, pkt| seals.extend(flows::sending(PeerId(id.0), pkt.as_ref())),
+                        );
+                        (received, seals)
+                    },
+                    |flows, received| {
+                        let local =
+                            Self::admit_inbound(&self.map, &self.clock, flows, received.to_local);
+                        (local, received.to_peers, received.to_source)
+                    },
+                    |flows, seals| {
+                        for (flow, header) in seals {
+                            flows.record_seal(flow, header, tick);
+                        }
+                    },
+                )
             }
             _ => Default::default(),
         };
 
+        let now = Instant::now();
+
+        let to_peers = to_peers
+            .into_iter()
+            .map(|(k, v)| (ts_transport::PeerId(k.0), v))
+            .inspect(|(id, _)| {
+                self.active_peers.insert(*id, now);
+            });
+
+        let to_peers = self
+            .ur_out
+            .route_replies(transport, sender, to_peers, to_source);
+
+        self.ensure_events(now);
+
+        InboundResult {
+            to_local,
+            to_peers,
+            disco,
+            stun,
+        }
+    }
+
+    /// Check and route the entire batch against the leases it arrived with.
+    fn admit_inbound(
+        map: &NetworkMap,
+        clock: &network_map::Clock,
+        flows: &mut flows::Flows,
+        to_local: HashMap<ts_tunnel::PeerId, Vec<PacketMut>>,
+    ) -> overlay_router::inbound::Result {
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -203,7 +264,7 @@ impl DataPlane {
                     }
                 },
             )
-            .map(|(peer_id, mut packets)| -> Vec<PacketMut> {
+            .map(|(peer_id, mut packets)| {
                 let _span = tracing::trace_span!(
                     "src_filter_inbound",
                     peer_id = ?peer_id,
@@ -216,14 +277,14 @@ impl DataPlane {
                         tracing::trace!("does not look like ip packet");
                         return false;
                     };
-                    let verdict = self.map.permits(PeerId(peer_id.0), src, self.clock.now());
+                    let verdict = map.permits(PeerId(peer_id.0), src, clock.now());
                     tracing::trace!(?src, verdict);
                     verdict
                 });
 
-                packets
+                (PeerId(peer_id.0), packets)
             })
-            .map(|mut v| {
+            .map(|(peer, mut v)| {
                 let _span =
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
@@ -232,6 +293,7 @@ impl DataPlane {
                         tracing::trace!("does not look like ip packet");
                         return false;
                     };
+                    let reply = flows.admits(peer, &pkt, clock.now());
 
                     // The stack can reassemble a different transport packet
                     // after this check. Until reassembly is authenticated and
@@ -281,9 +343,12 @@ impl DataPlane {
 
                     // TODO(npry): wire in nodecaps
                     let caps = [];
-                    let verdict = self.map.filter.can_access(&info, caps);
+                    let verdict = reply || map.filter.can_access(&info, caps);
+                    if verdict && !reply && info.ip_proto == IpProto::UDP {
+                        flows.serves(peer, info.port);
+                    }
 
-                    tracing::trace!(?info, ?caps, verdict);
+                    tracing::trace!(?info, ?caps, reply, verdict);
 
                     verdict
                 });
@@ -291,28 +356,9 @@ impl DataPlane {
                 v
             });
 
-        let now = Instant::now();
-
-        let to_peers = to_peers
-            .into_iter()
-            .map(|(k, v)| (ts_transport::PeerId(k.0), v))
-            .inspect(|(id, _)| {
-                self.active_peers.insert(*id, now);
-            });
-
-        let to_local = self.map.local.route(to_local.flatten());
-        let to_peers = self
-            .ur_out
-            .route_replies(transport, sender, to_peers, to_source);
-
-        self.ensure_events(now);
-
-        InboundResult {
-            to_local,
-            to_peers,
-            disco,
-            stun,
-        }
+        // Routing consumes the lazy iterator, including the record of UDP
+        // service ports reached through policy, before we publish any leases.
+        map.local.route(to_local.flatten())
     }
 
     /// Return the next time at which [`DataPlane::process_events`] must be called.

@@ -3,30 +3,28 @@ use core::{borrow::Borrow, hash::Hash, slice};
 use ipnet::IpNet;
 use smallvec::{SmallVec, smallvec};
 use ts_bart::{RouteModification, RoutingTable, RoutingTableExt};
-use ts_control::{DerpRegion, Node, StableNodeId};
+use ts_control::{DerpRegion, Node};
 use ts_derp::RegionId;
 use ts_keys::NodePublicKey;
 use ts_kv_store::{
     TxnId,
-    schema::index::{IndexMaintenance, MultiIndexRead, UniqueIndexRead},
+    schema::index::{IndexMaintenance, MultiIndexRead},
 };
 use ts_transport::PeerId;
 
 use crate::{control_runner, derp_latency, peer_tracker};
 
+// Control's records are not trusted to be unique. PeerTracker excludes
+// contested ones before publishing, and no index here may panic.
 ts_kv_store::store! {
     tables: {
         Peers(
             PeerId => Node;
             peer_tracker::KV_OWNER;
-            index(node_key: NodePublicKey; assert);
-            index(stable_id: StableNodeId; assert);
-            index(control_id: ts_control::NodeId = |node: &Node| Some(node.id); replace);
-            index(hostname: String; replace);
-            index(fqdn: String = |node: &Node| node.fqdn_opt(false); assert);
+            index(node_key: NodePublicKey; replace);
             index(
                 tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];
-                custom(BartIpIndex)
+                multi
             );
             index(route: IpNet = |node: &Node| node.accepted_routes.clone(); custom_multi(BartRouteIndex));
         ),
@@ -44,42 +42,6 @@ ts_kv_store::store! {
 }
 
 type PeerIds = SmallVec<[PeerId; 2]>;
-
-#[derive(Default)]
-pub struct BartIpIndex(pub ts_bart::Table<PeerId>);
-
-impl IndexMaintenance<IpNet, PeerId> for BartIpIndex {
-    fn insert(&mut self, key: IpNet, base_key: PeerId, _txn_id: TxnId) {
-        self.0.insert(key, base_key);
-    }
-
-    fn remove<R>(&mut self, key: &IpNet, base_key: &R, _txn_id: TxnId)
-    where
-        PeerId: Borrow<R>,
-        R: ?Sized + Eq,
-    {
-        self.0.modify(*key, |id| match id {
-            Some(id) if (*id).borrow() == base_key => RouteModification::Remove,
-            _ => RouteModification::Noop,
-        });
-    }
-
-    fn clear(&mut self, _txn_id: TxnId) {
-        self.0.clear();
-    }
-
-    fn commit(&mut self, _txn_id: TxnId) {}
-}
-
-impl UniqueIndexRead<IpNet, PeerId> for BartIpIndex {
-    fn get<Q>(&self, key: &Q, _txn_id: TxnId) -> Option<&PeerId>
-    where
-        IpNet: Borrow<Q>,
-        Q: ?Sized + Hash + Eq + ToOwned<Owned = IpNet>,
-    {
-        self.0.lookup_prefix_exact(key.to_owned())
-    }
-}
 
 #[derive(Default)]
 pub struct BartRouteIndex(pub ts_bart::Table<PeerIds>);

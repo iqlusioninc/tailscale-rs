@@ -63,7 +63,8 @@ A fresh control stream starts with no inherited packet rules, peers or
 local identity. The SDK does not request stream resumption. It keeps the
 last map subject to its deadlines during disconnection and replaces it
 atomically on the first node, peer or filter update of the new stream.
-Keepalives cannot change this state. Updates within one stream can omit
+Keepalives cannot change this state. The SDK reports the local node which the
+peer tracker holds, so a new map without one withdraws the previous identity. Updates within one stream can omit
 unchanged fields, even when supplying a complete peer list.
 
 Inbound filtering requires a complete TCP or UDP header. The SDK drops
@@ -134,7 +135,10 @@ server outage leaves the last map subject to its existing deadlines.
 The control actor can process a withdrawal while waiting for an endpoint
 update or a diagnostic ping. Each stream allows one endpoint update and
 one ping in flight, each with a 30-second timeout. Further endpoint changes
-coalesce into the latest snapshot. Overlapping pings are skipped. A timeout
+coalesce into the latest snapshot. Control may ignore the endpoints on a
+streaming map request, so each change of endpoints or latencies stays owed,
+across reconnections, until control acknowledges an update which carried it.
+Overlapping pings are skipped. A timeout
 or temporary error on an endpoint update leaves the stream running. A
 refusal takes precedence over any queued update. Each endpoint task records
 its outcome on the stream before notifying the actor. When the stream ends,
@@ -149,12 +153,39 @@ If decoding a peer field fails, the runtime checks local machine approval
 separately so an explicit denial still ends the login. Keepalives carry
 no map changes.
 
-Only the peer tracker installs maps. It starts empty after a restart and
-acknowledges each packet policy change. Peer lookups wait during interactive
-login. On terminal refusal the tracker clears its indexes and answers both
-pending and new lookups with no matches. Use `Device::is_authorized` to
-distinguish refusal from an ordinary lookup miss. The retained bus carries
-addresses for the netstack and cannot replay a grant.
+The upstream wire types borrow their strings, which `serde_json` can supply
+only for text which needs no unescaping. Go escapes `&`, `<` and `>` as well as
+quotes and backslashes. The runtime decodes each map frame through a
+[deserializer](crates/ts_runtime/src/control_runner/lend.rs) which keeps
+unescaped strings in a per-frame arena and lends them, so the published
+upstream types decode escaped strings.
+
+Transport and server failures are retried without limit. The first retry is
+immediate. Later ones wait up to 1, 2, 4, 8, 16 and then 30 seconds, with
+jitter. A session lasting a minute starts the series again. A 429, or a 503
+with `Retry-After`, can lengthen a registration wait up to 300 seconds.
+Registration, the map request and each map frame must arrive within 120
+seconds. `Device::new` does not wait for control.
+
+Only the peer tracker installs maps. It computes the whole effect of an update
+before publishing it, so peers may exchange names, keys or addresses. Records
+which share a node key, among themselves or with the local node, are all left
+out of the data plane until control resolves them. An ambiguous name resolves
+to no peer, except that a bare hostname shared by several tailnets means the
+one in the local node's own. `Device::peer_by_tailnet_ip` requires a unique
+host address and excludes the local node. Use `Device::peers_with_route` for
+covering routes. A peer keeps its identifier while its stable ID persists.
+
+The tracker starts empty after a restart, and the control connection then
+requests a complete map. Each later frame of a stream names the tracker which
+holds its base. Any other tracker refuses it before changing anything, so a
+delta never passes for a whole map. The tracker acknowledges each packet policy
+change. Peer lookups wait during interactive login. Before growing a queue
+of pending queries, the runtime drops requests whose callers have canceled.
+On terminal refusal the tracker clears its
+indexes and answers both pending and new lookups with no matches. Use
+`Device::is_authorized` to distinguish refusal from an ordinary lookup miss.
+The retained bus carries addresses for the netstack and cannot replay a grant.
 
 Withdrawal removes WireGuard peers and invalidates pending overlay sends.
 It cannot recall packets already handed off, erase data buffered in a
@@ -169,6 +200,44 @@ alone cannot undo explicit expiry. A fresh node record can clear the flag.
 It also ignores map changes on keepalives. Remove this adapter once the
 upstream client preserves these fields and applies the same ordering rules.
 
+## Replies
+
+The tailnet filter names what a peer may send unprompted. Sending also grants a
+reply lease: temporary authority to receive packets of the same flow from the
+same peer, with the addresses and ports reversed. Replies need no filter rule.
+
+A packet counts as sent once it is encrypted for the peer. One still waiting for
+a handshake grants nothing, and one which policy or a full queue discards never
+does. If an inbound batch completes the handshake, packets already in that
+batch cannot use leases opened or renewed by releasing the queue. The underlay
+may yet lose an encrypted packet, which the data plane cannot see.
+
+| This node sends | A lease lasts |
+| --- | --- |
+| A TCP SYN | 120 seconds while the connection opens, then 24 hours from each later segment sent. A reset ends it as soon as the application asks to send one. |
+| A UDP datagram | 120 seconds from each datagram sent. |
+| An ICMP echo request | 30 seconds, for the same identifier. |
+
+A lease never admits a bare SYN or an echo request. A SYN-ACK or an echo reply
+sent creates none. UDP cannot tell an answer from a request, so the data plane
+remembers each local port to which policy has admitted a peer's datagram.
+Sending from such a port renews a lease but creates none: answering a peer does
+not let it keep sending after its rule is removed. A peer which has used 64
+ports counts as having used all of them. This memory lasts while the peer
+remains installed. After the peer is removed and added again, a datagram sent
+from a formerly served port opens a lease like any other.
+
+A lease ends when its peer is removed, changes key, expires or loses the remote
+address, or when this node loses the local address. A filter change does not end
+it, since it rests on what this node sent. The tables hold 4096 TCP, 4096 UDP
+and 256 echo leases and drop the one least recently sent on. ICMP errors remain
+subject to the filter, although stock Tailscale admits them.
+
+A TCP connection which receives for more than 24 hours while sending nothing,
+or a UDP flow which does so for more than 120 seconds, stops being admitted.
+Stock Tailscale admits any TCP segment other than a SYN, so it has no such
+TCP limit.
+
 ## Validation
 
 Run on Rust stable. The four packages declare Rust 1.92 as their minimum.
@@ -182,18 +251,23 @@ cargo package --workspace --locked
 typos
 ```
 
+CI also runs Clippy and the tests on Rust 1.92, and the Kani proofs.
+
 Only the interoperability tests depend on the original `ts_tunnel`. They
 exchange actual WireGuard messages with that independent implementation in
 both directions. They simulate the underlay. The upstream control protocol
 still depends on `ts_noise`.
 
 The [Shikaku checks](crates/net/ts_dataplane/tests/shikaku/README.md)
-compare the Rust ownership and deadline predicate and the queue generation
-across two updates with compiled rules.
-The linked instructions reproduce the Kani proof and rebuild the bytecode.
-Shikaku is a test dependency. The proofs assume correct input facts and
-sequential map updates. Separate tests exercise control decoding, route
-selection, queue backpressure, and dispatch through real tunnel endpoints.
+compare the Rust ownership, deadline, queue generation and reply lease
+decisions with compiled rules. The linked page states what each Kani proof
+covers. `./scripts/kani.sh` runs them with Kani 0.68.0, including the rules for
+recovering the control connection and the bounds on its delays. Shikaku is a
+test dependency. The proofs assume correct input facts and serialized map
+updates and packet batches. Kani also checks that a batch can spend only
+leases held before publishing its own queue releases. Separate tests exercise
+control decoding, recovery, route selection, queue backpressure, and dispatch
+through real tunnel endpoints.
 
 The ignored SDK tests require a disposable test tailnet, appropriate policy,
 and a test key in `TS_RS_TEST_AUTHKEY`. Run them explicitly with

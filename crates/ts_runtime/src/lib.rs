@@ -25,12 +25,14 @@ mod multiderp;
 mod netmon;
 mod netstack_actor;
 mod path_discoverer;
+mod peer_set;
 pub mod peer_tracker;
 mod registry;
 mod retained_bus;
 mod route_updater;
 mod stunner;
 mod task;
+mod waiter;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};

@@ -1,25 +1,26 @@
 //! Peer delta update tracking.
 
-use std::{
-    collections::HashSet,
-    net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::{collections::HashSet, net::IpAddr, sync::Arc};
 
+use jiff::Timestamp;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
-    reply::ReplySender,
 };
 use ts_bart::RoutingTable;
 use ts_control::Node;
 use ts_dataplane::{NetworkMap, async_tokio::DataPlane};
+use ts_keys::NodePublicKey;
 use ts_transport::{OverlayTransportId, PeerId};
 
-use crate::{Error, control_runner::MapUpdate, env::Env, kv, netstack_actor::LocalAddresses};
+use crate::{
+    Error,
+    control_runner::{MapUpdate, continuity},
+    env::Env,
+    netstack_actor::LocalAddresses,
+    peer_set::{self, PeerSet},
+    waiter::Waiter,
+};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
@@ -27,6 +28,8 @@ pub struct PeerTracker {
     transport: OverlayTransportId,
     session: Option<Arc<()>>,
     local: Option<Node>,
+    peers: PeerSet,
+    incarnation: Incarnation,
     filter: ts_packetfilter::CheckingFilter<
         ts_packetfilter::HashbrownFilter,
         ts_bart_packetfilter::BartFilter,
@@ -34,8 +37,19 @@ pub struct PeerTracker {
     installed_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
     // A queue exists only while a first map or interactive login is pending.
     // After a terminal refusal the committed empty table is authoritative.
-    pending_requests: Option<Vec<Pending>>,
+    pending_requests: Option<Vec<Waiter<Self>>>,
     env: Env,
+}
+
+/// Identifies one tracker instance. A replacement has no base for deltas, so
+/// a control session which sees this change must start again.
+#[derive(Clone, Debug)]
+pub(crate) struct Incarnation(Arc<()>);
+
+impl PartialEq for Incarnation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
@@ -50,29 +64,42 @@ fn node_routes(node: &Node) -> impl Iterator<Item = ipnet::IpNet> {
 
 impl PeerTracker {
     fn peer_by_name_opt(&self, name: &str) -> Option<Node> {
-        let name = name.trim_end_matches('.');
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
-        let indexes = txn.Peers.indexes();
+        let peers = &txn.Peers;
+        let nodes: Vec<&Node> = peers.into_iter().map(|(_, node)| node).collect();
+        let tailnet = self.local.as_ref().and_then(|n| n.tailnet.as_deref());
 
-        indexes
-            .fqdn
-            .get(name)
-            .or_else(|| indexes.hostname.get(name))
-            .map(|(_, node)| node)
+        peer_set::find_by_name(nodes.into_iter(), name, tailnet).cloned()
     }
 
     fn peer_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<Node> {
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
 
-        let id = *txn.Peers.indexes().tailnet_ip.inner().0.lookup(ip)?;
-        txn.Peers.get(&id)
+        // An address identifies a peer only if exactly one published record
+        // claims that host. Leave longest-prefix matching to get_route.
+        if self
+            .local
+            .as_ref()
+            .is_some_and(|local| local.tailnet_address.contains(ip))
+        {
+            return None;
+        }
+        txn.Peers
+            .indexes()
+            .tailnet_ip
+            .with(&ipnet::IpNet::from(ip), |rows| {
+                let (_, peer) = rows.next()?;
+                rows.next().is_none().then(|| peer.clone())
+            })?
     }
 
-    /// Get the nodes with the closest matching route.
-    fn get_route(&self, route: ipnet::IpNet) -> Vec<Node> {
+    /// Get the nodes with the most specific route which covers `ip`.
+    fn get_route(&self, ip: IpAddr) -> Vec<Node> {
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
 
-        let Some(ids) = txn.Peers.indexes().route.inner().0.lookup_prefix(route) else {
+        // Not `lookup_prefix`: in ts_bart 0.8.1 it also returns routes which
+        // do not cover the query.
+        let Some(ids) = txn.Peers.indexes().route.inner().0.lookup(ip) else {
             return Vec::new();
         };
 
@@ -93,28 +120,30 @@ impl kameo::Actor for PeerTracker {
             transport,
             session: None,
             local: None,
+            peers: Default::default(),
+            incarnation: Incarnation(Arc::new(())),
             filter: Default::default(),
             installed_filter: Arc::new(ts_packetfilter::DropAllFilter),
             pending_requests: Some(Vec::new()),
             env,
         };
-        // The packet core outlives a supervised tracker. A replacement
-        // has lost the base for deltas, so it cannot keep the old map.
+        // The packet core and peer table outlive a supervised tracker. A
+        // replacement has lost the base for deltas, so it keeps neither.
         // An ordinary control reconnect does not restart the tracker.
-        tracker
+        let stale = tracker
             .dataplane
-            .update(|core| core.install(tracker.empty_map()))
+            .update(|core| {
+                core.install(tracker.empty_map());
+                tracker.publish_peers(None)
+            })
             .await;
         tracker.env.publish(LocalAddresses(None)).await?;
+        if !stale.deletions.is_empty() {
+            tracker.env.publish(Arc::new(stale)).await?;
+        }
         tracker.env.register(None, &slf).await?;
         Ok(tracker)
     }
-}
-
-enum Pending {
-    PeerByName(PeerByName, ReplySender<Option<Node>>),
-    AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
-    TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -145,7 +174,9 @@ mod msg_impl {
             if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = name, "no peer state seen yet, queueing request");
 
-                pending.push(Pending::PeerByName(PeerByName { name }, sender));
+                Waiter::queue(pending, sender, move |tracker| {
+                    tracker.peer_by_name_opt(&name)
+                });
 
                 return deleg;
             }
@@ -181,12 +212,12 @@ mod msg_impl {
             if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                pending.push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
+                Waiter::queue(pending, sender, move |tracker| tracker.get_route(ip));
 
                 return deleg;
             }
 
-            sender.send(self.get_route(ip.into()));
+            sender.send(self.get_route(ip));
 
             deleg
         }
@@ -204,7 +235,9 @@ mod msg_impl {
             if let Some(pending) = &mut self.pending_requests {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                pending.push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
+                Waiter::queue(pending, sender, move |tracker| {
+                    tracker.peer_by_tailnet_ip_opt(ip)
+                });
 
                 return deleg;
             }
@@ -225,25 +258,46 @@ pub(crate) struct PeerState {
 
 #[derive(Clone)]
 pub(crate) enum MapCommand {
-    Apply(MapUpdate),
+    /// A continuation is valid only at the tracker which acknowledged its base.
+    Apply(MapUpdate, Option<Incarnation>),
     /// Interactive login may still supply a new map.
     Withdraw,
     /// No more updates are expected. Finish lookups against the empty table.
     Reject,
 }
 
+/// The tracker's committed view after processing a control frame.
+pub(crate) struct MapReceipt {
+    pub(crate) holder: Incarnation,
+    pub(crate) local: Option<Node>,
+}
+
+impl PeerTracker {
+    fn receipt(&self) -> MapReceipt {
+        MapReceipt {
+            holder: self.incarnation.clone(),
+            local: self.local.clone(),
+        }
+    }
+}
+
 impl Message<MapCommand> for PeerTracker {
-    type Reply = Result<(), ()>;
+    type Reply = Result<MapReceipt, ()>;
 
     async fn handle(
         &mut self,
         command: MapCommand,
-        ctx: &mut Context<Self, Self::Reply>,
+        _: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         // Only approved frames can supply a map. A machine denial clears
         // the same state as an explicit refusal from either HTTP endpoint.
         let frame = match &command {
-            MapCommand::Apply(update) => {
+            MapCommand::Apply(update, expected) => {
+                // Refuse before anything changes: a replacement tracker would
+                // take this delta for a whole map.
+                if !continuity::extends(expected.as_ref(), &self.incarnation) {
+                    return Err(());
+                }
                 update.state.as_ref().ok().map(|msg| (&update.session, msg))
             }
             MapCommand::Withdraw | MapCommand::Reject => None,
@@ -253,7 +307,7 @@ impl Message<MapCommand> for PeerTracker {
             && msg.node.is_none()
             && msg.packetfilter.is_none()
         {
-            return Ok(());
+            return Ok(self.receipt());
         }
 
         // This is the single writer for overlay authority. Each message
@@ -264,13 +318,11 @@ impl Message<MapCommand> for PeerTracker {
             .update(|core| {
                 let Some((session, msg)) = frame else {
                     self.reset(None);
+                    self.peers = PeerSet::default();
                     core.install(self.empty_map());
-                    return self
-                        .update_peers(&ts_control::PeerUpdate::Full(Vec::new()), true)
-                        .map(Some)
-                        .ok_or(());
+                    return Some(self.publish_peers(None));
                 };
-                // ControlRunner can reconnect while this actor stays alive.
+                // ControlRunner reconnects while this actor stays alive.
                 // A fresh stream starts empty. Never combine its peer map
                 // with a local identity or named rules from a prior stream.
                 let fresh = self
@@ -280,21 +332,6 @@ impl Message<MapCommand> for PeerTracker {
                 if fresh {
                     self.reset(Some(session.clone()));
                 }
-
-                let empty = ts_control::PeerUpdate::Full(Vec::new());
-                let peers = msg.peer_update.as_ref().or(fresh.then_some(&empty));
-                let changes = match peers {
-                    Some(update) => match self.update_peers(update, fresh) {
-                        Some(state) => Some(state),
-                        None => {
-                            // A rejected delta leaves no trustworthy base for
-                            // the next partial update. Withdraw and stop.
-                            core.install(self.empty_map());
-                            return Err(());
-                        }
-                    },
-                    None => None,
-                };
                 if let Some(node) = &msg.node {
                     self.local = Some(node.clone());
                 }
@@ -302,6 +339,17 @@ impl Message<MapCommand> for PeerTracker {
                     ts_packetfilter_state::apply_update(&mut self.filter, rules.clone(), map);
                     self.installed_filter = Arc::new(self.filter.clone());
                 }
+
+                let empty = ts_control::PeerUpdate::Full(Vec::new());
+                let update = msg.peer_update.as_ref().or(fresh.then_some(&empty));
+                if let Some(update) = update {
+                    self.peers = self.peers.next(update, fresh);
+                }
+                let local_key = self.local.as_ref().map(|n| n.node_key);
+                // The local key is one of those which can contest a peer's.
+                let changes =
+                    (update.is_some() || msg.node.is_some()).then(|| self.publish_peers(local_key));
+
                 if let Some(local) = &self.local {
                     let mut next = NetworkMap::new(
                         node_routes(local),
@@ -309,23 +357,24 @@ impl Message<MapCommand> for PeerTracker {
                         local.node_key_expiry,
                         self.installed_filter.clone(),
                     );
-                    let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
-                    for (id, peer) in peers {
-                        next.add_peer(*id, peer.node_key, peer.node_key_expiry, node_routes(peer));
+                    for (peer, admitted) in self.peers.admissions(local_key) {
+                        // A contested record keeps its routes, so that no
+                        // broader route takes them over, but is expired.
+                        let expiry = match admitted {
+                            true => peer.node.node_key_expiry,
+                            false => Some(Timestamp::UNIX_EPOCH),
+                        };
+                        next.add_peer(peer.id, peer.node.node_key, expiry, node_routes(&peer.node));
                     }
                     core.install(next);
                 } else if fresh {
                     // A partial first frame must withdraw the old map too.
                     core.install(self.empty_map());
                 }
-                Ok(changes)
+                changes
             })
             .await;
 
-        let Ok(changes) = changes else {
-            ctx.stop();
-            return Err(());
-        };
         // Only answer after the packet core and peer indexes agree. Keep
         // existing waiters across repeated challenges. A terminal refusal
         // resolves them even if no usable map ever arrived.
@@ -351,7 +400,7 @@ impl Message<MapCommand> for PeerTracker {
         {
             tracing::error!(error = %e, "publishing peer state update");
         }
-        Ok(())
+        Ok(self.receipt())
     }
 }
 
@@ -372,119 +421,29 @@ impl PeerTracker {
         )
     }
 
-    fn update_peers(&self, peer_update: &ts_control::PeerUpdate, fresh: bool) -> Option<PeerState> {
-        let mut upserts = HashSet::new();
-        let mut deletions = HashSet::default();
-
-        {
-            let mut txn = self.env.kv_store().begin_transaction(KV_OWNER);
-
-            match peer_update {
-                ts_control::PeerUpdate::Full(new_nodes) => {
-                    tracing::trace!("full peer update");
-
-                    let new_ids = new_nodes
-                        .iter()
-                        .map(|x| &x.stable_id)
-                        .collect::<HashSet<_>>();
-
-                    txn.Peers.retain(|id, peer| {
-                        let retain = new_ids.contains(&peer.stable_id);
-
-                        if !retain {
-                            deletions.insert(*id);
-                        }
-
-                        retain
-                    });
-
-                    for node in new_nodes {
-                        let peer_id = upsert_peer(&mut txn, node);
-                        upserts.insert(peer_id);
-                    }
-                }
-
-                ts_control::PeerUpdate::Delta {
-                    patch,
-                    remove,
-                    upsert,
-                } => {
-                    tracing::trace!("delta peer update");
-                    if fresh {
-                        // A leading delta has no base. Only its complete
-                        // upserts can supply peers for this session.
-                        txn.Peers.retain(|id, _| {
-                            deletions.insert(*id);
-                            false
-                        });
-                    }
-
-                    for peer in remove {
-                        let Some(id) = txn.Peers.indexes().control_id().delete(peer) else {
-                            tracing::error!(control_node_id = peer, "removed peer was unknown");
-                            continue;
-                        };
-                        deletions.insert(id);
-                    }
-
-                    for peer in upsert {
-                        let id = upsert_peer(&mut txn, peer);
-
-                        upserts.insert(id);
-                    }
-
-                    for update in patch {
-                        if txn
-                            .Peers
-                            .indexes()
-                            .control_id()
-                            .with_mut(&update.id, |id, node| {
-                                node.apply_update(update);
-                                upserts.insert(*id);
-                            })
-                            .is_none()
-                        {
-                            tracing::warn!(?update, "no peer for update");
-                        };
-                    }
-                }
-            }
-
-            let peer_count = txn.Peers.len();
-
-            match txn.commit() {
-                Ok(_) => {
-                    tracing::debug!(
-                        n_upsert = upserts.len(),
-                        n_delete = deletions.len(),
-                        peer_count,
-                        "new peer state"
-                    );
-                }
-                Err(e @ ts_kv_store::Error::NonUniqueIndexKey(_)) => {
-                    tracing::error!(error = %e, "discarding peer update");
-                    return None;
-                }
-                Err(ts_kv_store::Error::TransactionFailed) => {
-                    tracing::error!("peer transaction failed");
-                    return None;
-                }
+    /// Replace the peer table, which other actors read, in one transaction.
+    fn publish_peers(&self, local: Option<NodePublicKey>) -> PeerState {
+        let mut txn = self.env.kv_store().begin_transaction(KV_OWNER);
+        let mut deletions: HashSet<PeerId> = txn.Peers.iter().map(|(id, _)| *id).collect();
+        txn.Peers.clear();
+        for (peer, admitted) in self.peers.admissions(local) {
+            if admitted {
+                deletions.remove(&peer.id);
+                txn.Peers.insert(peer.id, peer.node.clone());
+            } else {
+                tracing::warn!(node_key = %peer.node.node_key, "peer's node key is contested");
             }
         }
-
-        Some(PeerState { deletions })
+        let peer_count = txn.Peers.len();
+        // No index of this table rejects a row.
+        match txn.commit() {
+            Ok(_) => tracing::debug!(peer_count, n_delete = deletions.len(), "new peer state"),
+            Err(error) => tracing::error!(%error, "publishing the peer table"),
+        }
+        PeerState {
+            deletions: deletions.into_iter().collect(),
+        }
     }
-}
-
-fn upsert_peer(txn: &mut kv::Transaction, peer: &Node) -> PeerId {
-    static NEXT_PEER_ID: AtomicU32 = AtomicU32::new(0);
-
-    txn.Peers
-        .indexes()
-        .stable_id()
-        .upsert(&peer.stable_id, peer, || {
-            PeerId(NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed))
-        })
 }
 
 impl PeerTracker {
@@ -498,17 +457,7 @@ impl PeerTracker {
         }
 
         for req in pending {
-            match req {
-                Pending::PeerByName(PeerByName { name }, reply) => {
-                    reply.send(self.peer_by_name_opt(&name));
-                }
-                Pending::TailnetIp(PeerByTailnetIp { ip }, reply) => {
-                    reply.send(self.peer_by_tailnet_ip_opt(ip));
-                }
-                Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
-                    reply.send(self.get_route(ip.into()));
-                }
-            }
+            req.resolve(self);
         }
     }
 }
@@ -517,7 +466,36 @@ impl PeerTracker {
 mod tests {
     use super::*;
     use crate::Spawn;
-    use futures::FutureExt;
+    use futures::{FutureExt, StreamExt};
+
+    struct PendingCount;
+
+    impl Message<PendingCount> for PeerTracker {
+        type Reply = usize;
+
+        async fn handle(&mut self, _: PendingCount, _: &mut Context<Self, usize>) -> usize {
+            self.pending_requests.as_ref().unwrap().len()
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_name_lookups_do_not_accumulate_during_login() {
+        let state = ts_keys::NodeState::generate();
+        let (dp, _disco, _stun, _peers) = DataPlane::new(state.node_keys.clone());
+        let tracker = PeerTracker::spawn((Env::new(state), Arc::new(dp), 5.into()));
+        let query = || PeerByName {
+            name: "a.example".into(),
+        };
+        let live = tracker.ask(query()).enqueue().await.unwrap();
+        for _ in 0..64 {
+            let pending = tracker.ask(query()).enqueue().await.unwrap();
+            // Wait for the query to reach the queue before dropping its receiver.
+            assert!(tracker.ask(PendingCount).await.unwrap() <= 8);
+            drop(pending);
+        }
+        tracker.ask(MapCommand::Reject).await.unwrap();
+        assert!(live.await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn terminal_refusal_completes_waiters_across_interactive_challenges() {
@@ -552,5 +530,79 @@ mod tests {
         assert!(matches!(name.now_or_never(), Some(Ok(None))));
         assert!(matches!(address.now_or_never(), Some(Ok(None))));
         assert!(matches!(routes.now_or_never(), Some(Ok(nodes)) if nodes.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn peers_can_exchange_names_within_one_delta() {
+        let state = ts_keys::NodeState::generate();
+        let (dp, _disco, _stun, _peers) = DataPlane::new(state.node_keys.clone());
+        let tracker = PeerTracker::spawn((Env::new(state), Arc::new(dp), 5.into()));
+
+        let [a, b] = [7, 8].map(|id| (id, ts_keys::NodeKeyPair::random().public));
+        let peer = |(id, key): (u64, ts_keys::NodePublicKey), name: &str| {
+            serde_json::json!({"ID":id,"StableID":format!("n{id}"),"Name":name,"Key":key.to_string(),
+                "Addresses":[format!("100.64.0.{id}/32"), format!("fd7a:115c:a1e0::{id}/128")]})
+        };
+        let mut bytes = Vec::new();
+        for map in [
+            serde_json::json!({"Peers":[peer(a, "a.example."), peer(b, "b.example.")]}),
+            serde_json::json!({"PeersChanged":[peer(a, "b.example."), peer(b, "a.example.")]}),
+        ] {
+            let map = map.to_string();
+            bytes.extend(u32::try_from(map.len()).unwrap().to_le_bytes());
+            bytes.extend(map.into_bytes());
+        }
+
+        let mut updates =
+            std::pin::pin!(crate::control_runner::map_updates(Arc::new(()), &bytes[..]));
+        while let Some(update) = updates.next().await {
+            tracker.ask(MapCommand::Apply(update, None)).await.unwrap();
+        }
+        for (name, id) in [("a.example", 8), ("b.example", 7)] {
+            let peer = tracker.ask(PeerByName { name: name.into() }).await.unwrap();
+            assert_eq!(peer.map(|peer| peer.id), Some(id), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn address_and_route_lookups_follow_removal_and_reuse() {
+        let state = ts_keys::NodeState::generate();
+        let (dp, _disco, _stun, _peers) = DataPlane::new(state.node_keys.clone());
+        let tracker = PeerTracker::spawn((Env::new(state), Arc::new(dp), 5.into()));
+
+        let peer = |id: u64, host: u64| {
+            serde_json::json!({"ID":id,"StableID":format!("n{id}"),"Name":format!("p{id}.example."),
+                "Key":ts_keys::NodeKeyPair::random().public.to_string(),
+                "Addresses":[format!("100.64.0.{host}/32"), format!("fd7a:115c:a1e0::{host}/128")],
+                "AllowedIPs":[format!("100.64.0.{host}/32"), format!("10.{host}.0.0/16")]})
+        };
+        let mut bytes = Vec::new();
+        for map in [
+            serde_json::json!({"Peers":[peer(1, 7), peer(2, 8)]}),
+            // Peer 1 leaves, and a new one takes over peer 2's addresses.
+            serde_json::json!({"PeersRemoved":[1, 2], "PeersChanged":[peer(3, 8)]}),
+        ] {
+            let map = map.to_string();
+            bytes.extend(u32::try_from(map.len()).unwrap().to_le_bytes());
+            bytes.extend(map.into_bytes());
+        }
+
+        let mut updates =
+            std::pin::pin!(crate::control_runner::map_updates(Arc::new(()), &bytes[..]));
+        while let Some(update) = updates.next().await {
+            tracker.ask(MapCommand::Apply(update, None)).await.unwrap();
+        }
+        for (ip, id) in [("100.64.0.7", None), ("100.64.0.8", Some(3))] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let peer = tracker.ask(PeerByTailnetIp { ip }).await.unwrap();
+            assert_eq!(peer.map(|peer| peer.id), id, "{ip}");
+        }
+        // No route covers 10.7.0.1 any more, though a neighbouring one remains.
+        for (ip, ids) in [("10.7.0.1", vec![]), ("10.8.0.1", vec![3])] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let peers = tracker.ask(PeerByAcceptedRoute { ip }).await.unwrap();
+            let found: Vec<_> = peers.iter().map(|peer| peer.id).collect();
+            assert_eq!(found, ids, "{ip}");
+        }
     }
 }

@@ -217,6 +217,64 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         assert_ne!(id, new_id);
         id = new_id;
     }
+    let Some(Exchange {
+        mut a,
+        to_a,
+        to_b,
+        mut received,
+    }) = first_packet(&dp, id, alice, bob, relay, port).await
+    else {
+        return Vec::new();
+    };
+    if established.is_some() || replacement.is_some() {
+        // Prove that data has crossed this session before the decision.
+        // The next packet uses the same tunnel, without a new handshake.
+        assert_eq!(
+            received
+                .values()
+                .flatten()
+                .map(|p| p[15])
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        if let Some(update) = replacement {
+            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
+        } else if let Some(failure) = established {
+            let mut state = super::RegState::NotRegistered {
+                pending_auth_requests: Vec::new(),
+            };
+            state.refusal(&tracker, failure).await.unwrap();
+        }
+        let data = a
+            .process_outbound(vec![packet(1, port)])
+            .to_peers
+            .remove(&(5.into(), to_b))
+            .unwrap();
+        received = dp
+            .inner()
+            .await
+            .process_inbound(4.into(), &to_a, data)
+            .to_local;
+    }
+    received.into_values().flatten().map(|p| p[15]).collect()
+}
+
+pub(super) struct Exchange {
+    a: DataPlane,
+    to_a: DynEndpoint,
+    to_b: DynEndpoint,
+    pub(super) received: ts_dataplane::overlay_router::inbound::Result,
+}
+
+// Also exercise the packet boundary after the HTTP/2 control actor retires.
+pub(super) async fn first_packet(
+    dp: &ts_dataplane::async_tokio::DataPlane,
+    id: PeerId,
+    alice: NodeKeyPair,
+    bob: ts_keys::NodePublicKey,
+    relay: bool,
+    port: u16,
+) -> Option<Exchange> {
     // Only the simulated remote controls its source. The receiver uses
     // the real control-plane route and a rule for exactly one source IP.
     let mut a = DataPlane::new(alice.clone());
@@ -249,56 +307,28 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
         .to_peers
         .remove(&(5.into(), to_b.clone()))
         .unwrap();
-    let Some(answer) = dp
+    let answer = dp
         .inner()
         .await
         .process_inbound(4.into(), &to_a, hello)
         .to_peers
-        .remove(&(4.into(), to_a.clone()))
-    else {
-        return Vec::new();
-    };
+        .remove(&(4.into(), to_a.clone()))?;
     let data = a
         .process_inbound(5.into(), &to_b, answer)
         .to_peers
         .remove(&(5.into(), to_b.clone()))
         .unwrap();
-    let mut received = dp
+    let received = dp
         .inner()
         .await
         .process_inbound(4.into(), &to_a, data)
         .to_local;
-    if established.is_some() || replacement.is_some() {
-        // Prove that data has crossed this session before the decision.
-        // The next packet uses the same tunnel, without a new handshake.
-        assert_eq!(
-            received
-                .values()
-                .flatten()
-                .map(|p| p[15])
-                .collect::<Vec<_>>(),
-            [1]
-        );
-        if let Some(update) = replacement {
-            tracker.ask(super::MapCommand::Apply(update)).await.unwrap();
-        } else if let Some(failure) = established {
-            let mut state = super::RegState::NotRegistered {
-                pending_auth_requests: Vec::new(),
-            };
-            state.refusal(&tracker, failure).await.unwrap();
-        }
-        let data = a
-            .process_outbound(vec![packet(1, port)])
-            .to_peers
-            .remove(&(5.into(), to_b))
-            .unwrap();
-        received = dp
-            .inner()
-            .await
-            .process_inbound(4.into(), &to_a, data)
-            .to_local;
-    }
-    received.into_values().flatten().map(|p| p[15]).collect()
+    Some(Exchange {
+        a,
+        to_a,
+        to_b,
+        received,
+    })
 }
 
 #[tokio::test]

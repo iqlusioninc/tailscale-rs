@@ -1,0 +1,65 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags:
+      - 'iq-ts-tunnel/v*'
+      - 'iq-ts-dataplane/v*'
+      - 'iq-ts-runtime/v*'
+      - 'iq-tailscale/v*'
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'iqlusioninc/tailscale-rs' && github.event.created
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ steps.tag.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Match the package and full version to the tag
+        id: tag
+        shell: bash
+        run: |
+          package=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er --arg tag "$GITHUB_REF_NAME" '
+              .packages[] | select(.name + "/v" + .version == $tag) | .name
+            ')
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+      - name: Verify the selected package against published dependencies
+        run: cargo publish --locked --dry-run --registry crates-io -p "$PACKAGE"
+        env:
+          PACKAGE: ${{ steps.tag.outputs.package }}
+
+  crates-io:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo publish --locked --no-verify --registry crates-io -p "$PACKAGE"
+        env:
+          PACKAGE: ${{ needs.verify.outputs.package }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

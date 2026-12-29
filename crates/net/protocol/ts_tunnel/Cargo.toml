@@ -1,6 +1,6 @@
 [package]
 name = "iq-ts-tunnel"
-version.workspace = true
+version = "0.1.0+0.8.1"
 description = "WireGuard adapter for iq-tailscale using iq-sanstun"
 categories = ["cryptography", "network-programming", "encoding"]
 keywords = ["tailscale", "wireguard", "tunnel", "udp", "sans-io"]

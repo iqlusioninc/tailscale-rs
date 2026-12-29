@@ -16,3 +16,8 @@ Run the checks in README.md. Keep stock ts_tunnel confined to interoperability
 tests. Run live tests only with explicit test credentials and authorization.
 Record changes in CHANGELOG.md. Do not submit changes upstream on the user's
 behalf.
+
+Version each published crate independently as `<fork>+<upstream>`.
+Use only the fork version in Cargo requirements. When integrating upstream,
+record the exact revision and affected crates in CHANGELOG.md. See
+[RELEASING.md](RELEASING.md) for version selection and publication.

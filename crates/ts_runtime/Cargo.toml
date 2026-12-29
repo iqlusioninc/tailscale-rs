@@ -1,7 +1,7 @@
 [package]
 name = "iq-ts-runtime"
-version.workspace = true
-description = "tailscale runtime"
+version = "0.1.0+0.8.1"
+description = "Control and networking runtime for iq-tailscale"
 categories = ["network-programming"]
 keywords = ["tailscale", "runtime"]
 

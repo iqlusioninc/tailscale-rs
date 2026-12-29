@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "iq-tailscale"
-version = "0.8.1"
+version = "0.1.0+0.8.1"
 dependencies = [
  "axum",
  "bytes",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "iq-ts-dataplane"
-version = "0.8.1"
+version = "0.1.0+0.8.1"
 dependencies = [
  "bitrs",
  "bytes",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "iq-ts-runtime"
-version = "0.8.1"
+version = "0.1.0+0.8.1"
 dependencies = [
  "bumpalo",
  "bytes",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "iq-ts-tunnel"
-version = "0.8.1"
+version = "0.1.0+0.8.1"
 dependencies = [
  "iq-sanstun",
  "rand 0.10.4",

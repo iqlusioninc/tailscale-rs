@@ -12,14 +12,17 @@ discovery, DERP transport, packet filters, and smoltcp network stack.
 
 ## Using the SDK
 
-The package name distinguishes this fork from upstream. Existing Rust imports
-can continue to use `tailscale`. For a sibling checkout, use the dependency below.
-After publishing, omit the path and keep the same version.
+Use the published package under the existing Rust import name `tailscale`.
 
 ```toml
 [dependencies]
-tailscale = { package = "iq-tailscale", path = "../iq-tailscale", version = "=0.8.1" }
+tailscale = { package = "iq-tailscale", version = "0.1.0" }
 ```
+
+Each crate has its own version. In `0.1.0+0.8.1`, the fork version is
+`0.1.0` and the upstream baseline is `0.8.1`. Cargo matches requirements
+against the fork version. The suffix records provenance and makes no
+promise of API compatibility with upstream.
 
 One `Device` represents a tailnet node. Its UDP sockets carry IP traffic over
 that node's WireGuard sessions. In ShellGuard the socket carries encrypted
@@ -278,8 +281,8 @@ during traffic, and verify rekey, detach, resume, and revocation.
 
 ## Release
 
-Review the four package archives and publish in the order in the table.
-The workspace records both local paths and exact versions. Cargo replaces the
-paths with normal registry dependencies in the packaged manifests. No
-downstream workspace override is required. The upstream BSD license and
-patent notice accompany each crate.
+The workspace uses local paths for development. Cargo replaces them with
+registry dependencies when packaging. Each crate includes the upstream BSD
+license and patent notice. See the
+[release guide](https://github.com/iqlusioninc/tailscale-rs/blob/main/RELEASING.md)
+for upstream synchronization, versioning, and per-crate tags.

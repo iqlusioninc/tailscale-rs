@@ -1,3 +1,5 @@
 # iq-ts-runtime
 
-Runtime for the unofficial iq-tailscale SDK fork. The control client supplies the node keys. This runtime installs them in the iq-sanstun data plane.
+Runtime for the experimental, unofficial iq-tailscale SDK fork. The peer
+tracker installs addresses, keys, deadlines, routes, and packet policy
+together in the iq-sanstun data plane.

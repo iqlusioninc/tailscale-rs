@@ -9,7 +9,6 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "BSD-3-Clause"
-version = "0.8.1"
 repository = "https://github.com/iqlusioninc/tailscale-rs"
 rust-version = "1.92"
 
@@ -38,9 +37,13 @@ yoke = { version = "0.8", default-features = false }
 zerocopy = { version = "0.8", features = ["derive"] }
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
-# Keep the forked packages in lockstep with the SDK release.
-ts_runtime = { package = "iq-ts-runtime", path = "crates/ts_runtime", version = "=0.8.1" }
+# Each fork has its own compatibility series. The upstream version is
+# build metadata on the package, never part of a dependency requirement.
+ts_runtime = { package = "iq-ts-runtime", path = "crates/ts_runtime", version = "0.1.0" }
+ts_dataplane = { package = "iq-ts-dataplane", path = "crates/net/ts_dataplane", version = "0.1.0" }
+ts_tunnel = { package = "iq-ts-tunnel", path = "crates/net/protocol/ts_tunnel", version = "0.1.0" }
 
+# Shared components come from the upstream release.
 ts_bart = { version = "=0.8.1" }
 ts_bart_packetfilter = { version = "=0.8.1" }
 
@@ -52,7 +55,6 @@ ts_control_serde = { version = "=0.8.1" }
 ts_kv_store = { version = "=0.8.1" }
 ts_kv_store_kameo = { version = "=0.8.1" }
 
-ts_dataplane = { package = "iq-ts-dataplane", path = "crates/net/ts_dataplane", version = "=0.8.1" }
 ts_derp = { version = "=0.8.1" }
 ts_disco_protocol = { version = "=0.8.1" }
 ts_netcheck = { version = "=0.8.1" }
@@ -61,7 +63,6 @@ ts_netstack_smoltcp = { version = "=0.8.1" }
 ts_packetfilter = { version = "=0.8.1" }
 ts_packetfilter_state = { version = "=0.8.1" }
 ts_transport = { version = "=0.8.1" }
-ts_tunnel = { package = "iq-ts-tunnel", path = "crates/net/protocol/ts_tunnel", version = "=0.8.1" }
 
 ts_keys = { version = "=0.8.1" }
 ts_packet = { version = "=0.8.1" }
@@ -113,7 +114,7 @@ inherits = "release"
 [package]
 name = "iq-tailscale"
 include = ["/src/**", "/examples/**", "/tests/**", "/README.md", "/LICENSE", "/PATENTS", "/CHANGELOG.md"]
-version.workspace = true
+version = "0.1.0+0.8.1"
 description = "iqlusion fork of the Tailscale Rust SDK using iq-sanstun"
 categories = ["network-programming", "api-bindings", "authentication", "asynchronous"]
 keywords = ["tailscale", "networking"]

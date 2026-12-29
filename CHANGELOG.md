@@ -2,7 +2,13 @@
 
 Record breaking or significant changes here. All dates are UTC.
 
-## Unreleased - January 2027
+## 0.1.0+0.8.1 - 2026-12-29
+
+First iqlusion release of `iq-ts-tunnel`, `iq-ts-dataplane`, `iq-ts-runtime`,
+and `iq-tailscale`. All four start from the
+[upstream 0.8.1 tree](https://github.com/tailscale/tailscale-rs/tree/b6775217e8b2180dea9cc1c5dc55b117505de6ca).
+The fork versions each crate independently. Changes below are relative to
+that upstream release.
 
 - Admit replies to TCP connections, UDP datagrams and ICMP echo requests which this node initiates. The filter dropped them unless a rule named the local port. A UDP port which a peer has reached through policy gains that peer no authority by answering. A request grants this only once encrypted, so one discarded while waiting for a handshake grants nothing.
 - Check the entire incoming batch before opening or renewing reply leases for requests it releases. Verify the order with Kani.
@@ -31,6 +37,10 @@ Record breaking or significant changes here. All dates are UTC.
 - Honor local and remote key expiry, including explicit expiry from control. Discard pending packets on loss of ownership or a change of lease, and recheck them before encryption.
 - Update established routes when the preferred path changes between direct UDP and DERP.
 - Check the Rust ownership and deadline predicate against a Shikaku policy in tests. The SDK's runtime dependencies exclude Shikaku.
+
+---
+
+The remaining entries describe the upstream SDK before the fork.
 
 ## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
 

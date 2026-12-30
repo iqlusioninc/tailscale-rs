@@ -865,3 +865,47 @@ fn policy_admission_marks_the_port_before_publishing_the_queue() {
     let later = pair.send(vec![packet(1, 2022)]);
     assert!(pair.receive(later).to_local.is_empty());
 }
+
+#[test]
+fn a_jailed_peer_can_reply_but_cannot_use_a_matching_rule() {
+    for relay in [false, true] {
+        let mut pair = Pair::new();
+        if relay {
+            pair.relay();
+        }
+        let mut map = NetworkMap::new([host(1)], 5.into(), None, Arc::new(Service));
+        map.add_peer_with_access(BOB, pair.bob, None, [host(2)], PeerAccess::RepliesOnly);
+        pair.sender.install(map);
+        let request = pair.open(vec![packet(1, 2022)]);
+        assert!(!pair.receive(request).to_local.is_empty());
+
+        let back = |port| datagram([100, 64, 0, 2], 2022, [100, 64, 0, 1], port);
+        let sent = pair
+            .receiver
+            .process_outbound(vec![back(2022), back(12345)]);
+        let wire = sent.to_peers.into_values().flatten();
+        let (id, ep) = pair.sender.ur_out.table[&BOB].clone();
+        let got = pair.sender.process_inbound(id, &ep, wire);
+        assert_eq!(got.to_local[&5.into()], [back(12345)]);
+    }
+}
+
+#[test]
+fn blocking_a_peer_retires_its_lease_and_disables_sends() {
+    let mut pair = Pair::new();
+    let request = pair.open(vec![packet(1, 2022)]);
+    assert!(!pair.receive(request).to_local.is_empty());
+    assert!(holds_lease_at(&pair, pair.sender.clock.now()));
+
+    let mut blocked = NetworkMap::new([host(1)], 5.into(), None, Arc::new(Service));
+    blocked.add_peer_with_access(BOB, pair.bob, None, [host(2)], PeerAccess::Blocked);
+    pair.sender.install(blocked);
+    assert!(
+        pair.sender
+            .process_outbound(vec![packet(1, 2022)])
+            .to_peers
+            .is_empty()
+    );
+    pair.sender.install(sender_map(pair.bob, true, None, None));
+    assert!(!holds_lease_at(&pair, pair.sender.clock.now()));
+}

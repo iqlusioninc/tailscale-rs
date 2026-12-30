@@ -479,6 +479,11 @@ async fn endpoint_post_does_not_block_streamed_peer_removal() {
 }
 
 #[tokio::test]
+async fn requiring_tailnet_lock_retires_the_running_map() {
+    exercise_stream(Change::RequireLock).await;
+}
+
+#[tokio::test]
 async fn loss_of_approval_cancels_endpoint_updates() {
     exercise_stream(Change::DenyDuringPost).await;
 }
@@ -525,6 +530,7 @@ enum Change {
     EscapedPeer,
     UnreadableExpiry,
     RemovePeer,
+    RequireLock,
     DenyDuringPost,
     DenyDuringPing,
     RejectPost,
@@ -638,6 +644,9 @@ async fn exercise_stream(change: Change) {
                             });
                         }
                         let next = match change {
+                            Change::RequireLock => {
+                                json!({"TKAInfo":{"Head":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}})
+                            }
                             Change::UnreadableExpiry => {
                                 json!({"PeersChangedPatch":[{"NodeID":7,"KeyExpiry":"not a time"}]})
                             }
@@ -853,7 +862,10 @@ async fn exercise_stream(change: Change) {
         remove.notify_one();
         deleted.notified().await;
         assert!(tracker.ask(query()).await.unwrap().is_none());
-        if matches!(change, Change::DenyDuringPost | Change::DenyDuringPing) {
+        if matches!(
+            change,
+            Change::RequireLock | Change::DenyDuringPost | Change::DenyDuringPing
+        ) {
             assert_eq!(
                 runner.ask(AuthUrl).await.unwrap(),
                 AuthResponse::KeyRejected

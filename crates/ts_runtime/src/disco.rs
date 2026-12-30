@@ -47,7 +47,9 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let cmm = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>().unwrap();
+                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
+                    return;
+                };
 
                 for ep in &cmm.endpoints {
                     let addr = ep.socket_addr();
@@ -82,7 +84,9 @@ impl Message<IncomingDiscoMsg> for Disco {
                 }
             }
             Some(MessageType::Ping) => {
-                let ping = pkt.as_msg::<Ping>().unwrap();
+                let Some(ping) = pkt.as_msg::<Ping>() else {
+                    return;
+                };
                 tracing::debug!(?ping, "got ping");
 
                 let Some(sender) = msg.sender.as_udp() else {
@@ -145,5 +149,91 @@ impl Disco {
             .unwrap();
 
         buf.freeze()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Spawn;
+    use ts_disco_protocol::{Packet, Plaintext};
+    use ts_keys::NodeState;
+    use zerocopy::FromBytes;
+
+    // Version zero permits reading the discriminator even when a legacy
+    // ping omits its node key, or an endpoint list has a partial entry.
+    #[derive(Immutable, FromBytes, IntoBytes, KnownLayout)]
+    #[repr(transparent)]
+    struct LegacyPing([u8; 12]);
+    impl ts_disco_protocol::Message for LegacyPing {
+        const TYPE: MessageType = MessageType::Ping;
+    }
+
+    #[derive(Immutable, FromBytes, IntoBytes, KnownLayout)]
+    #[repr(transparent)]
+    struct PartialOffer(u8);
+    impl ts_disco_protocol::Message for PartialOffer {
+        const TYPE: MessageType = MessageType::CallMeMaybe;
+    }
+
+    fn decrypted(bytes: Bytes, local: &NodeState, sender: DynEndpoint) -> IncomingDiscoMsg {
+        let mut buf = ts_packet::PacketMut::from(bytes.as_ref());
+        Packet::from_encrypted_bytes_mut(&mut buf)
+            .unwrap()
+            .decrypt_in_place(&local.disco_keys.private)
+            .unwrap();
+        let packet = yoke::Yoke::try_attach_to_cart(buf.freeze(), |b| {
+            Packet::<Plaintext>::ref_from_bytes(b).map_err(|_| ())
+        })
+        .unwrap();
+        IncomingDiscoMsg {
+            transport: 1.into(),
+            sender,
+            packet,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_ping_does_not_kill_discovery() {
+        let env = Env::new(NodeState::generate());
+        let remote = NodeState::generate();
+        let bytes = Disco::mk_pkt::<LegacyPing>(
+            12,
+            &remote.disco_keys,
+            &env.keys.disco_keys.public,
+            |_| {},
+        );
+        let packet = decrypted(
+            bytes,
+            &env.keys,
+            DynEndpoint::udp("192.0.2.1:41641".parse().unwrap()),
+        );
+        assert_eq!(packet.packet.get().ty(), Some(MessageType::Ping));
+        assert!(packet.packet.get().as_msg::<Ping>().is_none());
+        let disco = Disco::spawn(env);
+        disco.ask(packet).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_partial_endpoint_does_not_kill_discovery() {
+        let env = Env::new(NodeState::generate());
+        let remote = NodeState::generate();
+        let bytes = Disco::mk_pkt::<PartialOffer>(
+            1,
+            &remote.disco_keys,
+            &env.keys.disco_keys.public,
+            |_| {},
+        );
+        let packet = decrypted(bytes, &env.keys, DynEndpoint::derp(remote.node_keys.public));
+        assert_eq!(packet.packet.get().ty(), Some(MessageType::CallMeMaybe));
+        assert!(
+            packet
+                .packet
+                .get()
+                .as_msg::<ts_disco_protocol::CallMeMaybe>()
+                .is_none()
+        );
+        let disco = Disco::spawn(env);
+        disco.ask(packet).await.unwrap();
     }
 }

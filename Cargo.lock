@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "iq-ts-dataplane"
-version = "0.1.0+0.8.1"
+version = "0.1.1+0.8.1"
 dependencies = [
  "bitrs",
  "bytes",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "iq-ts-runtime"
-version = "0.1.0+0.8.1"
+version = "0.1.1+0.8.1"
 dependencies = [
  "bumpalo",
  "bytes",

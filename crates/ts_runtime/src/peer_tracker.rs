@@ -1,16 +1,19 @@
 //! Peer delta update tracking.
 
-use std::{collections::HashSet, net::IpAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Weak},
+};
 
-use jiff::Timestamp;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
 use ts_bart::RoutingTable;
 use ts_control::Node;
-use ts_dataplane::{NetworkMap, async_tokio::DataPlane};
-use ts_keys::NodePublicKey;
+use ts_dataplane::{NetworkMap, PeerAccess, async_tokio::DataPlane};
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_transport::{OverlayTransportId, PeerId};
 
 use crate::{
@@ -254,6 +257,32 @@ pub use msg_impl::*;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
+    dataplane: Weak<DataPlane>,
+}
+
+pub(crate) struct ProbeTarget {
+    pub node: NodePublicKey,
+    pub disco: DiscoPublicKey,
+    pub endpoints: Vec<SocketAddr>,
+}
+
+impl PeerState {
+    /// The bus retains notifications after a key expires. Resolve the
+    /// destination afresh before each round, including during control loss.
+    pub(crate) async fn probe_target(&self, env: &Env, id: PeerId) -> Option<ProbeTarget> {
+        let dp = self.dataplane.upgrade()?;
+        let core = dp.inner().await;
+        env.kv_store().Peers.with(KV_OWNER, &id, |node| {
+            if !core.has_live_peer(id, node.node_key) {
+                return None;
+            }
+            Some(ProbeTarget {
+                node: node.node_key,
+                disco: node.disco_key?,
+                endpoints: node.underlay_addresses.clone(),
+            })
+        })?
+    }
 }
 
 #[derive(Clone)]
@@ -302,11 +331,18 @@ impl Message<MapCommand> for PeerTracker {
             }
             MapCommand::Withdraw | MapCommand::Reject => None,
         };
-        if let Some((_, msg)) = frame
-            && msg.peer_update.is_none()
-            && msg.node.is_none()
-            && msg.packetfilter.is_none()
+        if let Some((_, decoded)) = frame
+            && decoded.update.peer_update.is_none()
+            && decoded.update.node.is_none()
+            && decoded.update.packetfilter.is_none()
         {
+            // Keepalives may carry a clock sample, but never change the
+            // session which owns the current nodes or filter.
+            if let Some(time) = decoded.control_time {
+                self.dataplane
+                    .update(|core| core.observe_control_time(time))
+                    .await;
+            }
             return Ok(self.receipt());
         }
 
@@ -316,12 +352,16 @@ impl Message<MapCommand> for PeerTracker {
         let dataplane = self.dataplane.clone();
         let changes = dataplane
             .update(|core| {
-                let Some((session, msg)) = frame else {
+                let Some((session, decoded)) = frame else {
                     self.reset(None);
                     self.peers = PeerSet::default();
                     core.install(self.empty_map());
                     return Some(self.publish_peers(None));
                 };
+                if let Some(time) = decoded.control_time {
+                    core.observe_control_time(time);
+                }
+                let msg = &decoded.update;
                 // ControlRunner reconnects while this actor stays alive.
                 // A fresh stream starts empty. Never combine its peer map
                 // with a local identity or named rules from a prior stream.
@@ -343,7 +383,7 @@ impl Message<MapCommand> for PeerTracker {
                 let empty = ts_control::PeerUpdate::Full(Vec::new());
                 let update = msg.peer_update.as_ref().or(fresh.then_some(&empty));
                 if let Some(update) = update {
-                    self.peers = self.peers.next(update, fresh);
+                    self.peers = self.peers.next(update, fresh, &decoded.access);
                 }
                 let local_key = self.local.as_ref().map(|n| n.node_key);
                 // The local key is one of those which can contest a peer's.
@@ -357,14 +397,14 @@ impl Message<MapCommand> for PeerTracker {
                         local.node_key_expiry,
                         self.installed_filter.clone(),
                     );
-                    for (peer, admitted) in self.peers.admissions(local_key) {
-                        // A contested record keeps its routes, so that no
-                        // broader route takes them over, but is expired.
-                        let expiry = match admitted {
-                            true => peer.node.node_key_expiry,
-                            false => Some(Timestamp::UNIX_EPOCH),
-                        };
-                        next.add_peer(peer.id, peer.node.node_key, expiry, node_routes(&peer.node));
+                    for (peer, access) in self.peers.admissions(local_key) {
+                        next.add_peer_with_access(
+                            peer.id,
+                            peer.node.node_key,
+                            peer.node.node_key_expiry,
+                            node_routes(&peer.node),
+                            access,
+                        );
                     }
                     core.install(next);
                 } else if fresh {
@@ -385,7 +425,7 @@ impl Message<MapCommand> for PeerTracker {
         }
         // The same writer publishes the local addresses after the packet
         // commit. A partial first frame can also clear the previous node.
-        if self.local.is_none() || frame.is_some_and(|(_, msg)| msg.node.is_some()) {
+        if self.local.is_none() || frame.is_some_and(|(_, decoded)| decoded.update.node.is_some()) {
             let addresses = self.local.as_ref().map(|node| {
                 let addr = &node.tailnet_address;
                 [addr.ipv4.addr().into(), addr.ipv6.addr().into()]
@@ -426,12 +466,12 @@ impl PeerTracker {
         let mut txn = self.env.kv_store().begin_transaction(KV_OWNER);
         let mut deletions: HashSet<PeerId> = txn.Peers.iter().map(|(id, _)| *id).collect();
         txn.Peers.clear();
-        for (peer, admitted) in self.peers.admissions(local) {
-            if admitted {
+        for (peer, access) in self.peers.admissions(local) {
+            if access != PeerAccess::Blocked {
                 deletions.remove(&peer.id);
                 txn.Peers.insert(peer.id, peer.node.clone());
             } else {
-                tracing::warn!(node_key = %peer.node.node_key, "peer's node key is contested");
+                tracing::warn!(node_key = %peer.node.node_key, "peer excluded from network access");
             }
         }
         let peer_count = txn.Peers.len();
@@ -441,7 +481,8 @@ impl PeerTracker {
             Err(error) => tracing::error!(%error, "publishing the peer table"),
         }
         PeerState {
-            deletions: deletions.into_iter().collect(),
+            deletions,
+            dataplane: Arc::downgrade(&self.dataplane),
         }
     }
 }

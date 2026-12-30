@@ -5,7 +5,7 @@ use smallvec::{SmallVec, smallvec};
 use ts_bart::{RouteModification, RoutingTable, RoutingTableExt};
 use ts_control::{DerpRegion, Node};
 use ts_derp::RegionId;
-use ts_keys::NodePublicKey;
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_kv_store::{
     TxnId,
     schema::index::{IndexMaintenance, MultiIndexRead},
@@ -22,6 +22,7 @@ ts_kv_store::store! {
             PeerId => Node;
             peer_tracker::KV_OWNER;
             index(node_key: NodePublicKey; replace);
+            index(disco_key: DiscoPublicKey = |node: &Node| node.disco_key; multi);
             index(
                 tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];
                 multi

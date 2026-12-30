@@ -58,17 +58,33 @@ supplied the packet. Authenticated replies use ordinary peer routing.
 
 The runtime installs the local addresses, peer keys, accepted prefixes,
 deadlines, and packet filter together. A single longest-prefix lookup selects
-the outbound peer and checks who owns a decrypted source. The tailnet filter
-still decides which incoming traffic reaches local sockets. A path change
+the outbound peer and checks who owns a decrypted source. A path change
 only changes how to reach the peer.
 
-A fresh control stream starts with no inherited packet rules, peers or
+Peer restrictions bound the packet filter. An `IsJailed` peer can answer a
+locally initiated exchange under a reply lease. Even a matching filter rule
+cannot let it start one. The SDK has no peer API, so an `UnsignedPeerAPIOnly`
+record reserves its routes but gets no tunnel. A sparse patch keeps the
+restriction until a complete replacement arrives. Low-level callers
+installing control records should use `NetworkMap::add_peer_with_access`.
+The existing `add_peer` assumes an ordinary peer.
+
+The SDK cannot verify Tailnet Lock signatures. When a map reports that
+Tailnet Lock is enabled, the runtime withdraws the map and reports a
+terminal refusal. This check depends on an honest control server. Do not
+use this SDK where Tailnet Lock is required.
+
+A fresh control stream starts with no inherited packet rules, peers, or
 local identity. The SDK does not request stream resumption. It keeps the
 last map subject to its deadlines during disconnection and replaces it
 atomically on the first node, peer or filter update of the new stream.
-Keepalives cannot change this state. The SDK reports the local node which the
-peer tracker holds, so a new map without one withdraws the previous identity. Updates within one stream can omit
-unchanged fields, even when supplying a complete peer list.
+Keepalives cannot replace the map. A control time sample, including one
+on a keepalive, can advance the clock used to enforce existing deadlines.
+An older sample cannot move it back. Without a sample, accurate expiry
+still depends on the local clock. The SDK reports the local node which the
+peer tracker holds, so a new map without one withdraws the previous identity.
+Updates within one stream can omit unchanged fields, even when supplying a
+complete peer list.
 
 Inbound filtering requires a complete TCP or UDP header. The SDK drops
 fragmented inner IPv4 packets and inner IPv6 packets carrying a Fragment
@@ -87,8 +103,8 @@ it ignores both IPv4 and IPv6 default routes.
 The smoltcp device reserves space in a bounded Tokio queue before writing
 an outgoing packet. The SDK uses one packet per batch and 256 batch slots.
 The packet takes the current outbound generation when its construction
-starts. Changing any peer key, deadline, or route invalidates queued batches
-even if the original map returns. This deliberately drops unrelated pending
+starts. Changing a key, peer restriction, deadline, or route invalidates queued
+batches even if the original map returns. This drops unrelated pending
 batches on an authority change. A path change or a filter-only update
 preserves the generation. Low-level users receive an `OverlayTx` and can
 wait for space with `reserve` or handle a full queue from `send`.
@@ -195,19 +211,39 @@ It cannot recall packets already handed off, erase data buffered in a
 socket, or close application sessions. Applications that require session
 termination on revocation must enforce that separately.
 
-The upstream `ts_control` 0.8.1 node omits `MachineAuthorized` and `Expired`.
-The decoder can lose sparse changes for the same node. The runtime reads the flags
-and ordered `PeersChangedPatch` records alongside the upstream decoder.
+The upstream `ts_control` 0.8.1 node omits `MachineAuthorized`, `Expired`,
+`IsJailed`, and `UnsignedPeerAPIOnly`. The decoder can lose sparse changes
+for the same node. The runtime reads the flags and ordered
+`PeersChangedPatch` records alongside the upstream decoder.
 It applies patches after the full nodes in each frame. A future `KeyExpiry`
 alone cannot undo explicit expiry. A fresh node record can clear the flag.
 It also ignores map changes on keepalives. Remove this adapter once the
 upstream client preserves these fields and applies the same ordering rules.
 
+## Path discovery
+
+If Linux denies permission to open the rtnetlink route monitor, the runtime
+logs a warning and omits local interface hints. This can limit direct
+connectivity. STUN and DERP continue independently.
+
+A discovery key must belong to a live peer. The runtime checks the message
+body before dispatch. A UDP ping must name a matching node key. Legacy
+pings without a node key are ignored. A `CallMeMaybe` offer must arrive over
+DERP from the matching node. A pong can select a direct path only for an
+outstanding transaction at the probed UDP endpoint. A changed source
+address requires a new probe.
+
+Each scheduled probe round looks up the current node and discovery keys
+and checks both key deadlines before advertising local endpoints. This
+does not recall messages already handed to a transport. Discovery never
+authorizes an overlay packet.
+
 ## Replies
 
-The tailnet filter names what a peer may send unprompted. Sending also grants a
-reply lease: temporary authority to receive packets of the same flow from the
-same peer, with the addresses and ports reversed. Replies need no filter rule.
+For an ordinary peer the filter names what it may send unprompted.
+A locally initiated exchange gives the peer a temporary reply lease.
+It covers the same flow with the addresses and ports reversed.
+Replies need no filter rule.
 
 A packet counts as sent once it is encrypted for the peer. One still waiting for
 a handshake grants nothing, and one which policy or a full queue discards never

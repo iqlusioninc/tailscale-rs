@@ -1,4 +1,4 @@
-//! Decode control's map stream into [`StateUpdate`]s.
+//! Decode control maps without losing per-peer restrictions or clock samples.
 //!
 //! This stands in for `ts_control::client::map_stream` 0.8.1, which drops
 //! `MachineAuthorized` and `Expired`, keeps only the last patch per node on
@@ -20,6 +20,7 @@ use ts_control::{
     FilterUpdate, Node, NodeId, NodeStatus, NodeUpdate, PeerUpdate, StateUpdate, convert_derp_map,
 };
 use ts_control_serde::MapResponse;
+use ts_dataplane::PeerAccess;
 use ts_packetfilter_state::rules_to_pf;
 
 use super::lend;
@@ -36,14 +37,25 @@ pub(super) const WATCHDOG: Duration = Duration::from_secs(120);
 /// `KeyExpiry` says. Unlike Go's year-one zero time, the epoch is a deadline.
 const EXPIRED: Timestamp = Timestamp::UNIX_EPOCH;
 
-/// Neither failure carries data that could be installed as a map.
+/// A failed frame never supplies data that could be installed as a map.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MapFailure {
     MachineDenied,
+    UnsupportedTailnetLock,
     LostSync,
 }
 
 use MapFailure::{LostSync, MachineDenied};
+
+/// Preserve facts which ts_control 0.8.1 drops during conversion. Every
+/// complete peer record has a decision, even if both flags were omitted.
+/// A sparse patch has no decision and keeps the one on the installed peer.
+#[derive(Debug)]
+pub(crate) struct Frame {
+    pub(crate) update: StateUpdate,
+    pub(crate) access: HashMap<NodeId, PeerAccess>,
+    pub(crate) control_time: Option<Timestamp>,
+}
 
 /// What decides local approval, read alone when the rest of a map cannot be.
 #[derive(Deserialize)]
@@ -62,7 +74,7 @@ struct ApprovalNode {
 /// Decode one complete map, tracking which records control declared expired.
 /// `None` is an unreadable keepalive: it ends the stream and says nothing
 /// about the map.
-fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<StateUpdate, MapFailure>> {
+fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<Frame, MapFailure>> {
     let arena = Bump::new();
     let mut map = match lend::from_slice::<MapResponse>(json, &arena) {
         Ok(map) => map,
@@ -87,19 +99,25 @@ fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<StateUpda
         }
     };
 
+    let control_time = map.control_time;
+    let mut access = HashMap::new();
     let ping = map.ping_request.take();
     let pop_browser_url = map.pop_browser_url.and_then(|url| url.parse().ok());
-    // tailcfg.MapResponse allows ping and browser requests on keepalives,
-    // but never changes map state or expiry history.
+    // A keepalive can carry a clock sample, a ping or a browser request.
+    // It cannot change the map or explicit expiry flags.
     if map.keep_alive == Some(true) {
-        return Some(Ok(StateUpdate {
-            derp: None,
-            node: None,
-            peer_update: None,
-            ping,
-            packetfilter: None,
-            pop_browser_url,
-            dial_plan: None,
+        return Some(Ok(Frame {
+            control_time,
+            access,
+            update: StateUpdate {
+                derp: None,
+                node: None,
+                peer_update: None,
+                ping,
+                packetfilter: None,
+                pop_browser_url,
+                dial_plan: None,
+            },
         }));
     }
 
@@ -108,6 +126,12 @@ fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<StateUpda
     // approval on the replacement suffices.
     if map.node.as_ref().is_some_and(|n| !n.machine_authorized) {
         return Some(Err(MachineDenied));
+    }
+    // This SDK cannot verify Tailnet Lock signatures. Do not accept
+    // traffic on the strength of an unsigned map once lock is required.
+    if map.tka_info.as_ref().is_some_and(|info| !info.disabled) {
+        tracing::error!("Tailnet Lock is enabled but unsupported by this SDK");
+        return Some(Err(MapFailure::UnsupportedTailnetLock));
     }
     let node = map.node.as_ref().map(|wire| {
         let mut node = Node::from(wire);
@@ -121,9 +145,13 @@ fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<StateUpda
     let changes = map.peers_changed_patch.unwrap_or_default();
     // `Expired` and `KeyExpiry` are independent. Only a new complete record,
     // or removal, clears an explicit expiry.
-    let records = |wire: &[ts_control_serde::Node<'_>], expired: &mut HashSet<NodeId>| {
+    let mut records = |wire: &[ts_control_serde::Node<'_>], expired: &mut HashSet<NodeId>| {
         wire.iter()
             .map(|wire| {
+                access.insert(
+                    wire.id,
+                    PeerAccess::from_control(wire.is_jailed, wire.unsigned_peer_api_only),
+                );
                 if wire.expired {
                     expired.insert(wire.id);
                 } else {
@@ -203,14 +231,18 @@ fn decode(json: &[u8], expired: &mut HashSet<NodeId>) -> Option<Result<StateUpda
         )
     };
 
-    Some(Ok(StateUpdate {
-        derp: map.derp_map.as_ref().map(|d| convert_derp_map(d).collect()),
-        node,
-        peer_update,
-        ping,
-        packetfilter,
-        pop_browser_url,
-        dial_plan: map.control_dial_plan.map(Into::into),
+    Some(Ok(Frame {
+        control_time,
+        access,
+        update: StateUpdate {
+            derp: map.derp_map.as_ref().map(|d| convert_derp_map(d).collect()),
+            node,
+            peer_update,
+            ping,
+            packetfilter,
+            pop_browser_url,
+            dial_plan: map.control_dial_plan.map(Into::into),
+        },
     }))
 }
 
@@ -254,7 +286,7 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
 /// partial frame is never published.
 pub(super) fn map_stream(
     reader: impl AsyncRead + Unpin,
-) -> impl Stream<Item = Result<StateUpdate, MapFailure>> {
+) -> impl Stream<Item = Result<Frame, MapFailure>> {
     let state = Some((reader, HashSet::new()));
     stream::unfold(state, async |state| {
         let (mut reader, mut expired) = state?;
@@ -281,6 +313,22 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn only_an_enabled_lock_in_a_map_requires_verification() {
+        let mut expired = HashSet::new();
+        for msg in [
+            br#"{}"#.as_slice(),
+            br#"{"TKAInfo":{"Disabled":true}}"#,
+            br#"{"KeepAlive":true,"TKAInfo":{"Disabled":false}}"#,
+        ] {
+            assert!(matches!(decode(msg, &mut expired), Some(Ok(_))));
+        }
+        assert!(matches!(
+            decode(br#"{"TKAInfo":{}}"#, &mut expired),
+            Some(Err(MapFailure::UnsupportedTailnetLock))
+        ));
+    }
+
     #[tokio::test]
     async fn only_self_replacement_changes_machine_approval() {
         let mut bytes = frame(r#"{"Node":{"ID":1,"MachineAuthorized":true}}"#);
@@ -294,10 +342,10 @@ mod tests {
         bytes.extend(frame(r#"{"Node":{"ID":1,"MachineAuthorized":true}}"#));
 
         let mut updates = std::pin::pin!(map_stream(&bytes[..]));
-        let first = updates.next().await.unwrap().unwrap();
+        let first = updates.next().await.unwrap().unwrap().update;
         assert_eq!(first.node.unwrap().node_key_expiry, None);
         for _ in 0..3 {
-            let delta = updates.next().await.unwrap().unwrap();
+            let delta = updates.next().await.unwrap().unwrap().update;
             assert!(delta.node.is_none());
         }
         assert!(matches!(updates.next().await, Some(Err(MachineDenied))));
@@ -319,7 +367,7 @@ mod tests {
     }
 
     fn approved_updates(bytes: &[u8]) -> impl Stream<Item = StateUpdate> {
-        map_stream(bytes).map(|frame| frame.expect("unexpected machine denial"))
+        map_stream(bytes).map(|frame| frame.expect("unexpected machine denial").update)
     }
 
     #[tokio::test]

@@ -11,10 +11,10 @@ use kameo::{
 use ts_dataplane::async_tokio::{
     ActivePeers, DiscoBatch, FromUnderlay, OverlayTx, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
 };
-use ts_disco_protocol::{Packet, Plaintext};
+use ts_disco_protocol::{CallMeMaybe, MessageType, Packet, Ping, Plaintext, Pong};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
-use ts_util::fmt::{AsHexExt, HexCase};
+use zerocopy::FromBytes;
 
 use crate::{Error, Task, env::Env, route_updater::PeerRouteUpdate};
 
@@ -77,6 +77,48 @@ impl Debug for IncomingDiscoMsg {
 impl AsRef<Packet<Plaintext>> for IncomingDiscoMsg {
     fn as_ref(&self) -> &Packet<Plaintext> {
         self.packet.get()
+    }
+}
+
+const DISCO_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("discovery admission");
+
+impl DataplaneActor {
+    // Decryption identifies a discovery key. Check its association with
+    // a current node before publishing to either discovery consumer.
+    async fn admit_disco(&self, msg: &IncomingDiscoMsg) -> bool {
+        let packet = msg.packet.get();
+        let claimed = match (packet.ty(), msg.sender.as_udp(), msg.sender.as_derp()) {
+            (Some(MessageType::Ping), Some(_), _) => {
+                let Some(ping) = packet.as_msg::<Ping>() else {
+                    return false;
+                };
+                Some(ping.node_key)
+            }
+            (Some(MessageType::CallMeMaybe), _, Some(node))
+                if packet.as_msg::<CallMeMaybe>().is_some() =>
+            {
+                Some(node)
+            }
+            // Pongs carry no node key. Only the actor holding the
+            // outstanding transaction can use this as a probe result.
+            (Some(MessageType::Pong), Some(_), _) if packet.as_msg::<Pong>().is_some() => None,
+            _ => return false,
+        };
+
+        // PeerTracker commits the index and the tunnels under this lock.
+        // More than one node can have the same discovery key.
+        let core = self.dataplane.inner().await;
+        let txn = self.env.kv_store().begin_ro_transaction(DISCO_OWNER);
+        txn.Peers
+            .indexes()
+            .disco_key
+            .with(packet.sender_pubkey(), |mut rows| {
+                Iterator::any(&mut rows, |(id, node)| {
+                    claimed.is_none_or(|key| key == node.node_key)
+                        && core.has_live_peer(*id, node.node_key)
+                })
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -157,30 +199,32 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 sender_disco = tracing::field::Empty
             )
             .in_scope::<_, Option<IncomingDiscoMsg>>(|| {
-                let pkt = match Packet::from_encrypted_bytes_mut(buf.as_mut()) {
-                    Ok(pkt) => pkt,
-                    Err(e) => {
-                        tracing::error!(error = %e, "parsing disco message:\n{}",
-                            buf.iter().hexdump_string(HexCase::Lower)
-                        );
-                        return None;
-                    }
-                };
-
+                let pkt = Packet::from_encrypted_bytes_mut(buf.as_mut()).ok()?;
                 tracing::Span::current()
                     .record("sender_disco", tracing::field::display(pkt.sender_pubkey()));
 
-                if let Err(e) = pkt.decrypt_in_place(&self.env.keys.disco_keys.private) {
-                    tracing::error!(error = %e, "decrypting disco message");
+                // A public header can reject work cheaply, never authorize it.
+                // Release the read transaction before doing any decryption.
+                let known = self
+                    .env
+                    .kv_store()
+                    .begin_ro_transaction(DISCO_OWNER)
+                    .Peers
+                    .indexes()
+                    .disco_key
+                    .with(pkt.sender_pubkey(), |rows| rows.next().is_some())
+                    .unwrap_or(false);
+                if !known {
                     return None;
-                };
+                }
+                pkt.decrypt_in_place(&self.env.keys.disco_keys.private)
+                    .ok()?;
 
                 let pkt = yoke::Yoke::<&'static Packet<Plaintext>, _>::try_attach_to_cart(
                     buf.freeze(),
-                    // SAFETY: we just parsed this from the same buffer, so type/version are set correctly.
-                    |buf| unsafe { Packet::from_bytes_unchecked(buf) },
+                    |buf| Packet::<Plaintext>::ref_from_bytes(buf).map_err(|_| ()),
                 )
-                .unwrap();
+                .ok()?;
 
                 let pkt = IncomingDiscoMsg {
                     transport: transport_id,
@@ -193,7 +237,9 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 Some(pkt)
             });
 
-            if let Some(pkt) = pkt {
+            if let Some(pkt) = pkt
+                && self.admit_disco(&pkt).await
+            {
                 self.env.publish_noretain(pkt).await.unwrap();
             }
         }
@@ -262,5 +308,114 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         let dp = &mut *self.dataplane.inner().await;
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PeerTracker, control_runner::map_updates, disco::Disco, peer_tracker::MapCommand,
+        retained_bus::Publish,
+    };
+    use serde_json::json;
+    use ts_keys::NodeState;
+
+    #[derive(Default, kameo::Actor)]
+    struct Inbox(usize);
+
+    impl Message<IncomingDiscoMsg> for Inbox {
+        type Reply = ();
+        async fn handle(&mut self, _: IncomingDiscoMsg, _: &mut Context<Self, ()>) {
+            self.0 += 1;
+        }
+    }
+
+    #[kameo::messages]
+    impl Inbox {
+        #[message]
+        fn take_count(&mut self) -> usize {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_a_live_pair_of_node_and_disco_keys() {
+        let env = Env::new(NodeState::generate());
+        let actor = DataplaneActor::spawn(env.clone());
+        let (overlay, _tx, _rx, core) = actor.ask(NewOverlayTransport).await.unwrap();
+        let tracker = PeerTracker::spawn((env.clone(), core, overlay));
+        let inbox = Inbox::spawn_default();
+        env.subscribe::<IncomingDiscoMsg>(&inbox).await.unwrap();
+
+        let alice = NodeState::generate();
+        let bob = NodeState::generate();
+        let udp = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let relay = DynEndpoint::derp(alice.node_keys.public);
+        let target = &env.keys.disco_keys.public;
+        let ping = |who: &NodeState, claimed: &NodeState| {
+            Disco::mk_pkt::<Ping>(
+                Ping::size_with_padding(0),
+                &who.disco_keys,
+                target,
+                |ping| {
+                    ping.node_key = claimed.node_keys.public;
+                },
+            )
+        };
+        let offer = |who: &NodeState| {
+            Disco::mk_pkt::<CallMeMaybe>(
+                CallMeMaybe::size_for_endpoint_count(1),
+                &who.disco_keys,
+                target,
+                |list| {
+                    list.endpoints[0] = udp.as_udp().unwrap().into();
+                },
+            )
+        };
+        let count = async |sender: &DynEndpoint, bytes: bytes::Bytes| {
+            let batch = DiscoInternal((
+                1.into(),
+                sender.clone(),
+                vec![PacketMut::from(bytes.as_ref())],
+            ));
+            actor.ask(StreamMessage::Next(batch)).await.unwrap();
+            // Drain the bus before reading the receiving actor's mailbox.
+            env.bus.ask(Publish::unretained(())).await.unwrap();
+            inbox.ask(TakeCount).await.unwrap()
+        };
+        let install = async |expired: bool| {
+            let node = |id: u8, keys: &NodeState| {
+                json!({
+                    "ID":id, "StableID":format!("n{id}"), "MachineAuthorized":true,
+                    "Addresses":[format!("100.64.0.{id}/32"),format!("fd7a:115c:a1e0::{id}/128")],
+                    "Key":keys.node_keys.public.to_string(), "DiscoKey":keys.disco_keys.public.to_string(),
+                    "Expired":expired && id == 1,
+                })
+            };
+            let frame = json!({"Node":node(3,&env.keys), "Peers":[node(1,&alice), node(2,&bob)]})
+                .to_string();
+            let mut buf = (frame.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(frame.as_bytes());
+            let update = std::pin::pin!(map_updates(Arc::new(()), &buf[..]))
+                .next()
+                .await
+                .unwrap();
+            tracker.ask(MapCommand::Apply(update, None)).await.unwrap();
+        };
+
+        let before = count(&udp, ping(&alice, &alice)).await;
+        install(false).await;
+        assert_eq!(count(&udp, ping(&alice, &alice)).await, 1);
+        assert_eq!(count(&relay, offer(&alice)).await, 1);
+        let wrong_node = count(&udp, ping(&alice, &bob)).await;
+        let wrong_relay = count(&relay, offer(&bob)).await;
+        let wrong_path = count(&udp, offer(&alice)).await;
+        install(true).await;
+        let expired = count(&udp, ping(&alice, &alice)).await;
+        assert_eq!(
+            [before, wrong_node, wrong_relay, wrong_path, expired],
+            [0; 5]
+        );
     }
 }

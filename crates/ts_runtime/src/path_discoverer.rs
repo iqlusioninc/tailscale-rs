@@ -38,7 +38,7 @@ use smol_str::SmolStr;
 use tokio::time::MissedTickBehavior;
 use ts_dataplane::async_tokio::ActivePeers;
 use ts_disco_protocol::{CallMeMaybe, Ping, Pong};
-use ts_keys::DiscoPublicKey;
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 use ts_util::fmt::IterFmt;
 
@@ -181,6 +181,30 @@ enum ProbeState {
     },
 }
 
+/// A response must confirm the address probed in this transaction.
+/// Leave a mismatched transaction available for a later valid reply.
+fn confirm_probe(
+    probes: &mut HashMap<DynEndpoint, ProbeState>,
+    endpoint: &DynEndpoint,
+    tx: TxId,
+    transport: UnderlayTransportId,
+) -> bool {
+    let Some(entry) = probes.get_mut(endpoint) else {
+        return false;
+    };
+    let ProbeState::InFlight { sent, transaction } = &entry else {
+        return false;
+    };
+    if *transaction != tx {
+        return false;
+    }
+    *entry = ProbeState::Success {
+        latency: sent.elapsed(),
+        transport,
+    };
+    true
+}
+
 /// Finish one round and report whether the route updater needs a new path.
 /// An unanswered round withdraws the direct path so the peer can use DERP.
 fn update_best_path(
@@ -208,7 +232,8 @@ fn update_best_path(
 /// Single-peer path discovery agent.
 struct PeerPd {
     peer_id: PeerId,
-    disco_key: Option<DiscoPublicKey>,
+    peers: Arc<PeerState>,
+    target: Option<(NodePublicKey, DiscoPublicKey)>,
 
     /// Indicates whether we've had enough information to send probes yet.
     ///
@@ -229,32 +254,10 @@ struct PeerPd {
 
     /// Records for current-generation probes (in-flight, or newly succeeded).
     current_probes: HashMap<DynEndpoint, ProbeState>,
-    /// Lookup from transaction id to the endpoint to which it corresponds.
-    ///
-    /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
-    /// from timed out probes.
-    tx_lookup: HashMap<TxId, DynEndpoint>,
     /// Direct path published after the last completed round, if any.
     selected: Option<DirectPath>,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
-
-    /// Peer's endpoints learned from control which can be used for disco coordination, i.e. which
-    /// can be used to send `CallMeMaybe` messages.
-    ///
-    /// This field is part of a pair with `endpoints_ctrl` -- the two fields are partitioned out of
-    /// the peer's endpoints (reported from control) on the basis of their answer to
-    /// [`Endpoint::is_disco_coordinator`][ts_transport::Endpoint::is_disco_coordinator]. This field
-    /// has those which respond `true`.
-    coord_endpoints_ctrl: HashSet<DynEndpoint>,
-
-    /// Endpoints for this peer derived from the most recent netmap.
-    /// Excludes endpoints in [`PeerPd::disco_endpoints_ctrl`].
-    endpoints_ctrl: HashSet<DynEndpoint>,
-
-    /// Endpoints for this peer derived from the most recent
-    /// [`CallMeMaybe`][ts_disco_protocol::CallMeMaybe] disco message.
-    endpoints_cmm: HashSet<DynEndpoint>,
 
     /// Endpoints for which we've seen disco traffic arrive from this peer, mapped to the instant at
     /// which we most recently saw that traffic.
@@ -272,8 +275,17 @@ impl PeerPd {
     }
 
     async fn start_probes(&mut self) {
+        let target = self.peers.probe_target(&self.env, self.peer_id).await;
+        let keys = target.as_ref().map(|peer| (peer.node, peer.disco));
+        if self.target != keys {
+            // Do not let a successful old probe or learned address cross
+            // a withdrawal or key rotation under the same stable peer ID.
+            self.target = keys;
+            self.current_probes.clear();
+            self.seen_peer_endpoints.clear();
+        }
+
         // Close the previous round even if we cannot start another one.
-        self.tx_lookup.clear();
         if update_best_path(&mut self.selected, &mut self.current_probes) {
             self.env
                 .publish_noretain(PeerBestPath {
@@ -284,16 +296,8 @@ impl PeerPd {
                 .unwrap();
         }
 
-        let Some(disco_key) = self.disco_key else {
-            tracing::trace!("no disco key known for peer, can't send pings");
-            return;
-        };
-
-        if self.coord_endpoints_ctrl.is_empty() {
-            tracing::trace!("no disco coordinator endpoints, can't send callmemaybes");
-            return;
-        }
-
+        let Some(target) = target else { return };
+        let disco_key = target.disco;
         if self.this_node_endpoints.is_empty() {
             tracing::trace!("no node endpoints, skip");
             return;
@@ -301,53 +305,41 @@ impl PeerPd {
 
         self.started_probing = true;
 
-        // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
-        // already filtered at reception-time by Endpoint::is_disco_coordinator.
-        for ep in &self.coord_endpoints_ctrl {
-            let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
-                CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
-                &self.env.keys.disco_keys,
-                &disco_key,
-                |cmm| {
-                    for (tgt, ep) in cmm
-                        .endpoints
-                        .iter_mut()
-                        .zip(self.this_node_endpoints.iter())
-                    {
-                        *tgt = ep.endpoint.into();
-                    }
-                },
-            );
+        // Only DERP carries the node key of the coordinating sender.
+        let ep = DynEndpoint::derp(target.node);
+        let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
+            CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
+            &self.env.keys.disco_keys,
+            &disco_key,
+            |cmm| {
+                for (tgt, ep) in cmm
+                    .endpoints
+                    .iter_mut()
+                    .zip(self.this_node_endpoints.iter())
+                {
+                    *tgt = ep.endpoint.into();
+                }
+            },
+        );
 
-            self.env
-                .publish_noretain(SendDisco {
-                    ep: ep.clone(),
-                    buf: cmm_pkt,
-                })
-                .await
-                .unwrap();
+        self.env
+            .publish_noretain(SendDisco {
+                ep: ep.clone(),
+                buf: cmm_pkt,
+            })
+            .await
+            .unwrap();
 
-            tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
-        }
+        tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
 
-        // Send pings for all non-disco-coordinator endpoints.
-        let mut eps = self.seen_peer_endpoints.keys().collect::<HashSet<_>>();
-        eps.extend(&self.endpoints_cmm);
-        eps.extend(&self.endpoints_ctrl);
-
+        let mut eps = self
+            .seen_peer_endpoints
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        eps.extend(target.endpoints.into_iter().map(DynEndpoint::udp));
         for ep in eps {
-            if ep.is_disco_coordinator() {
-                continue;
-            }
-
-            Self::send_disco_ping(
-                &self.env,
-                ep.clone(),
-                disco_key,
-                &mut self.current_probes,
-                &mut self.tx_lookup,
-            )
-            .await;
+            Self::send_disco_ping(&self.env, ep, disco_key, &mut self.current_probes).await;
         }
     }
 
@@ -358,7 +350,6 @@ impl PeerPd {
         ep: DynEndpoint,
         disco_key: DiscoPublicKey,
         probe_state: &mut HashMap<DynEndpoint, ProbeState>,
-        tx_lookup: &mut HashMap<TxId, DynEndpoint>,
     ) {
         // TODO(npry): this currently makes the implicit, awkward, and not-generally-correct
         //   assumption that at most one underlay transport id can carry traffic of a given endpoint
@@ -393,13 +384,12 @@ impl PeerPd {
         .unwrap();
 
         probe_state.insert(
-            ep.clone(),
+            ep,
             ProbeState::InFlight {
                 sent: Instant::now(),
                 transaction: tx_id,
             },
         );
-        tx_lookup.insert(tx_id, ep);
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
     }
@@ -448,12 +438,9 @@ impl kameo::Actor for PeerPd {
             started_probing: false,
             selected: None,
             this_node_endpoints: Default::default(),
-            disco_key: Default::default(),
-            tx_lookup: Default::default(),
+            peers: Default::default(),
+            target: None,
             current_probes: Default::default(),
-            endpoints_cmm: Default::default(),
-            coord_endpoints_ctrl: Default::default(),
-            endpoints_ctrl: Default::default(),
             seen_peer_endpoints: Default::default(),
         })
     }
@@ -468,62 +455,17 @@ impl Message<ScheduleProbe> for PeerPd {
     }
 }
 
-const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("single-peer path discovery");
-
 impl Message<Arc<PeerState>> for PeerPd {
     type Reply = ();
 
     async fn handle(&mut self, state: Arc<PeerState>, _: &mut Context<Self, Self::Reply>) {
-        // if this peer was deleted from the netmap, let removal from ActivePeers handle killing
-        // this actor, otherwise control flow to PathDiscoverer may get confused. we can wipe out
-        // our endpoints and stop doing anything because that doesn't interfere.
-
-        if state.deletions.contains(&self.peer_id) {
-            for ep in self
-                .endpoints_ctrl
-                .drain()
-                .chain(self.coord_endpoints_ctrl.drain())
-            {
-                if self.endpoints_cmm.contains(&ep) || self.seen_peer_endpoints.contains_key(&ep) {
-                    continue;
-                }
-
-                if let Some(ent) = self.current_probes.remove(&ep)
-                    && let ProbeState::InFlight { transaction, .. } = ent
-                {
-                    self.tx_lookup.remove(&transaction);
-                }
-            }
-
-            tracing::debug!(peer_id = ?self.peer_id, "peer deletion: state wiped, waiting for disappearance from activepeers");
-
-            return;
+        let removed = state.deletions.contains(&self.peer_id);
+        self.peers = state;
+        if removed {
+            self.target = None;
+            self.current_probes.clear();
+            self.seen_peer_endpoints.clear();
         }
-
-        let Some((disco_key, (coord_endpoints, endpoints))) =
-            self.env
-                .kv_store()
-                .Peers
-                .with(KV_OWNER, &self.peer_id, |node| {
-                    let endpoints = node
-                        .underlay_addresses
-                        .iter()
-                        .copied()
-                        .map(DynEndpoint::udp)
-                        .chain(core::iter::once(DynEndpoint::derp(node.node_key)))
-                        .partition(|x| x.is_disco_coordinator());
-                    (node.disco_key, endpoints)
-                })
-        else {
-            return;
-        };
-
-        self.disco_key = disco_key;
-        self.coord_endpoints_ctrl = coord_endpoints;
-        self.endpoints_ctrl = endpoints;
-
-        tracing::trace!(peer_id = ?self.peer_id, endpoints_ctrl = ?self.endpoints_ctrl, disco_endpoints_ctrl = ?self.coord_endpoints_ctrl, "endpoint state updated");
-
         if !self.started_probing {
             self.start_probes().await;
         }
@@ -560,11 +502,21 @@ impl Message<IncomingDiscoMsg> for PeerPd {
     async fn handle(&mut self, msg: IncomingDiscoMsg, _ctx: &mut Context<Self, Self::Reply>) {
         let pkt = msg.packet.get();
 
-        if Some(pkt.sender_pubkey()) != self.disco_key.as_ref() {
+        let Some((node, disco)) = self.target else {
+            return;
+        };
+        if *pkt.sender_pubkey() != disco || msg.sender.as_udp().is_none() {
             return;
         }
 
-        self.seen_peer_endpoints.insert(msg.sender, Instant::now());
+        if let Some(ping) = pkt.as_msg::<Ping>() {
+            // Two nodes may share a discovery key. Only the named node
+            // should learn a new endpoint from this ping.
+            if ping.node_key == node {
+                self.seen_peer_endpoints.insert(msg.sender, Instant::now());
+            }
+            return;
+        }
 
         let Some(pong) = pkt.as_msg::<Pong>() else {
             return;
@@ -572,35 +524,128 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         tracing::trace!("got pong");
 
-        let Some(ep) = self.tx_lookup.remove(&pong.tx_id) else {
-            tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&pong.tx_id)), "no pong known with this tx id");
-            return;
-        };
-
-        let Some(entry) = self.current_probes.get_mut(&ep) else {
-            // this endpoint must have been removed while the check was in-flight, drop it
-            tracing::trace!(peer_id = ?self.peer_id, ?ep, "drop probe with missing state entry");
-            return;
-        };
-
-        let ProbeState::InFlight { sent, .. } = &entry else {
-            tracing::warn!("got ping response but it wasn't in-flight in endpoint entry");
-            return;
-        };
-
-        let elapsed = Instant::now() - *sent;
-        tracing::trace!(rtt = ?elapsed, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
-
-        *entry = ProbeState::Success {
-            latency: elapsed,
-            transport: msg.transport,
-        };
+        if confirm_probe(
+            &mut self.current_probes,
+            &msg.sender,
+            pong.tx_id,
+            msg.transport,
+        ) {
+            self.seen_peer_endpoints.insert(msg.sender, Instant::now());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_probed_endpoint_can_confirm_a_transaction_once() {
+        let a = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let b = DynEndpoint::udp("192.0.2.2:41641".parse().unwrap());
+        let flight = |transaction| ProbeState::InFlight {
+            sent: Instant::now(),
+            transaction,
+        };
+        let mut probes =
+            HashMap::from([(a.clone(), flight([1; 12])), (b.clone(), flight([2; 12]))]);
+        assert!(!confirm_probe(&mut probes, &b, [1; 12], 1.into()));
+        assert!(!confirm_probe(&mut probes, &a, [3; 12], 1.into()));
+        assert!(confirm_probe(&mut probes, &a, [1; 12], 1.into()));
+        assert!(!confirm_probe(&mut probes, &a, [1; 12], 2.into()));
+        let mut selected = None;
+        assert!(update_best_path(&mut selected, &mut probes));
+        assert_eq!(selected, Some((1.into(), a)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_peer_stops_receiving_discovery_offers() {
+        use crate::{
+            PeerTracker, control_runner::map_updates, peer_tracker::MapCommand,
+            retained_bus::Publish,
+        };
+        use futures::StreamExt;
+        use serde_json::json;
+        use ts_control::{Endpoint, EndpointType};
+        use ts_keys::NodeState;
+
+        #[derive(kameo::Actor)]
+        struct Capture(tokio::sync::mpsc::UnboundedSender<DynEndpoint>);
+        impl Message<SendDisco> for Capture {
+            type Reply = ();
+            async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, ()>) {
+                self.0.send(msg.ep).unwrap();
+            }
+        }
+        struct Flush;
+        impl Message<Flush> for Capture {
+            type Reply = ();
+            async fn handle(&mut self, _: Flush, _: &mut Context<Self, ()>) {}
+        }
+
+        let env = Env::new(NodeState::generate());
+        let remote = NodeState::generate();
+        let (dp, _d, _s, _p) =
+            ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+        let tracker = PeerTracker::spawn((env.clone(), Arc::new(dp), 5.into()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = Capture::spawn(Capture(tx));
+        env.subscribe::<SendDisco>(&capture).await.unwrap();
+        let flush = async || {
+            env.bus.ask(Publish::unretained(())).await.unwrap();
+            capture.ask(Flush).await.unwrap();
+        };
+
+        let install = async |expired| {
+            let frame = json!({
+                "Node":{"ID":1,"StableID":"n1","Key":env.keys.node_keys.public.to_string(),
+                    "MachineAuthorized":true,"Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"]},
+                "Peers":[{"ID":2,"StableID":"n2","Key":remote.node_keys.public.to_string(),
+                    "DiscoKey":remote.disco_keys.public.to_string(),"Expired":expired,
+                    "Endpoints":["192.0.2.2:41641"],"Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"]}]
+            }).to_string();
+            let mut buf = (frame.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(frame.as_bytes());
+            let update = std::pin::pin!(map_updates(Arc::new(()), &buf[..]))
+                .next()
+                .await
+                .unwrap();
+            tracker.ask(MapCommand::Apply(update, None)).await.unwrap();
+            flush().await;
+        };
+        install(false).await;
+        let id = {
+            let txn = env
+                .kv_store()
+                .begin_ro_transaction(crate::peer_tracker::KV_OWNER);
+            *txn.Peers.iter().next().unwrap().0
+        };
+        let actor = PeerPd::spawn((env.clone(), id));
+        actor.wait_for_startup_result().await.unwrap();
+        flush().await;
+        actor
+            .ask(NewEndpoints(Arc::from([Endpoint {
+                endpoint: "192.0.2.1:41641".parse().unwrap(),
+                ty: EndpointType::Local,
+            }])))
+            .await
+            .unwrap();
+        flush().await;
+        let expected = [
+            DynEndpoint::derp(remote.node_keys.public),
+            DynEndpoint::udp("192.0.2.2:41641".parse().unwrap()),
+        ];
+        let mut drain = || std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(drain(), expected);
+        install(true).await;
+        actor.ask(ScheduleProbe).await.unwrap();
+        flush().await;
+        assert!(drain().is_empty(), "probed a peer after explicit expiry");
+        install(false).await;
+        actor.ask(ScheduleProbe).await.unwrap();
+        flush().await;
+        assert_eq!(drain(), expected);
+    }
 
     fn success(ms: u64) -> ProbeState {
         ProbeState::Success {

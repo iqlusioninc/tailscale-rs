@@ -11,6 +11,7 @@ use std::{
 };
 
 use ts_control::{Node, NodeId, PeerUpdate, StableNodeId};
+use ts_dataplane::PeerAccess;
 use ts_keys::NodePublicKey;
 use ts_transport::PeerId;
 
@@ -18,6 +19,7 @@ use ts_transport::PeerId;
 pub(crate) struct Peer {
     pub id: PeerId,
     pub node: Node,
+    access: PeerAccess,
 }
 
 /// At most one record per `NodeID` and per stable identity.
@@ -34,12 +36,17 @@ impl PeerSet {
     /// The first update of a map session has no base, so only its complete
     /// records can supply peers.
     #[must_use]
-    pub(crate) fn next(&self, update: &PeerUpdate, fresh: bool) -> Self {
+    pub(crate) fn next(
+        &self,
+        update: &PeerUpdate,
+        fresh: bool,
+        access: &HashMap<NodeId, PeerAccess>,
+    ) -> Self {
         match update {
             PeerUpdate::Full(nodes) => {
                 let mut next = Self::default();
                 for node in nodes {
-                    next.replace(node, self);
+                    next.replace(node, self, access);
                 }
                 next
             }
@@ -55,7 +62,7 @@ impl PeerSet {
                     }
                 }
                 for node in upsert {
-                    next.replace(node, self);
+                    next.replace(node, self, access);
                 }
                 for change in patch {
                     match next.records.get_mut(&change.id) {
@@ -74,7 +81,9 @@ impl PeerSet {
         Some(peer)
     }
 
-    fn replace(&mut self, node: &Node, before: &Self) {
+    fn replace(&mut self, node: &Node, before: &Self, access: &HashMap<NodeId, PeerAccess>) {
+        // A missing decision must never confer ordinary network access.
+        let access = access.get(&node.id).copied().unwrap_or(PeerAccess::Blocked);
         self.remove(node.id);
         if let Some(old) = self.stable.get(&node.stable_id) {
             self.remove(*old);
@@ -86,17 +95,17 @@ impl PeerSet {
             .map_or_else(new_peer_id, |peer| peer.id);
         self.stable.insert(node.stable_id.clone(), node.id);
         let node = node.clone();
-        self.records.insert(node.id, Peer { id, node });
+        self.records.insert(node.id, Peer { id, node, access });
     }
 
-    /// Every record, in a fixed order, and whether it may be admitted.
+    /// Every record, in a fixed order, and its effective restriction.
     ///
     /// A tunnel is identified by its node key, so records which claim the same
     /// key, or `local`'s, cannot be told apart. None of them is admitted.
     pub(crate) fn admissions(
         &self,
         local: Option<NodePublicKey>,
-    ) -> impl Iterator<Item = (&Peer, bool)> {
+    ) -> impl Iterator<Item = (&Peer, PeerAccess)> {
         let mut seen: HashSet<NodePublicKey> = local.into_iter().collect();
         let contested: HashSet<NodePublicKey> = self
             .records
@@ -106,7 +115,12 @@ impl PeerSet {
             .collect();
         self.records.values().map(move |peer| {
             let key = peer.node.node_key;
-            (peer, Some(key) != local && !contested.contains(&key))
+            let access = if Some(key) == local || contested.contains(&key) {
+                PeerAccess::Blocked
+            } else {
+                peer.access
+            };
+            (peer, access)
         })
     }
 }
@@ -168,17 +182,23 @@ mod tests {
         set.records[&node].id
     }
 
+    fn ordinary(nodes: &[Node]) -> HashMap<NodeId, PeerAccess> {
+        nodes.iter().map(|n| (n.id, PeerAccess::Filtered)).collect()
+    }
+
     #[test]
     fn a_name_swap_keeps_both_identities() {
         let [a, b] = [node(1, "a", "x.example"), node(2, "b", "y.example")];
-        let first = PeerSet::default().next(&PeerUpdate::Full(vec![a.clone(), b.clone()]), true);
+        let nodes = vec![a.clone(), b.clone()];
+        let access = ordinary(&nodes);
+        let first = PeerSet::default().next(&PeerUpdate::Full(nodes), true, &access);
         let (mut a2, mut b2) = (a.clone(), b.clone());
         (a2.hostname, b2.hostname) = (b.hostname.clone(), a.hostname.clone());
         for update in [
             PeerUpdate::Full(vec![a2.clone(), b2.clone()]),
             delta(vec![a2.clone(), b2.clone()], Vec::new()),
         ] {
-            let next = first.next(&update, false);
+            let next = first.next(&update, false, &access);
             assert_eq!(id_of(&next, 1), id_of(&first, 1));
             assert_eq!(id_of(&next, 2), id_of(&first, 2));
             assert_eq!(next.records[&1].node.hostname, "y");
@@ -188,17 +208,30 @@ mod tests {
 
     #[test]
     fn identity_follows_the_stable_id() {
-        let first = PeerSet::default().next(&PeerUpdate::Full(vec![node(1, "a", "x.e")]), true);
+        let first = PeerSet::default().next(
+            &PeerUpdate::Full(vec![node(1, "a", "x.e")]),
+            true,
+            &HashMap::new(),
+        );
+        assert_eq!(first.records[&1].access, PeerAccess::Blocked);
         // The same stable identity under a new NodeID replaces the record.
-        let next = first.next(&delta(vec![node(9, "a", "x.e")], Vec::new()), false);
+        let next = first.next(
+            &delta(vec![node(9, "a", "x.e")], Vec::new()),
+            false,
+            &HashMap::new(),
+        );
         assert_eq!(next.records.len(), 1);
         assert_eq!(id_of(&next, 9), id_of(&first, 1));
         // A different identity reusing the NodeID is a different peer.
-        let reused = next.next(&delta(vec![node(9, "b", "x.e")], Vec::new()), false);
+        let reused = next.next(
+            &delta(vec![node(9, "b", "x.e")], Vec::new()),
+            false,
+            &HashMap::new(),
+        );
         assert_ne!(id_of(&reused, 9), id_of(&next, 9));
         assert!(!reused.stable.contains_key(&StableNodeId("a".into())));
         // Removal frees both keys.
-        let empty = reused.next(&delta(Vec::new(), vec![9]), false);
+        let empty = reused.next(&delta(Vec::new(), vec![9]), false, &HashMap::new());
         assert!(empty.records.is_empty() && empty.stable.is_empty());
     }
 
@@ -207,8 +240,13 @@ mod tests {
         let first = PeerSet::default().next(
             &PeerUpdate::Full(vec![node(1, "a", "x.e"), node(2, "b", "y.e")]),
             true,
+            &HashMap::new(),
         );
-        let next = first.next(&delta(vec![node(2, "b", "y.e")], Vec::new()), true);
+        let next = first.next(
+            &delta(vec![node(2, "b", "y.e")], Vec::new()),
+            true,
+            &HashMap::new(),
+        );
         assert_eq!(next.records.len(), 1);
         assert_eq!(id_of(&next, 2), id_of(&first, 2));
     }
@@ -222,11 +260,12 @@ mod tests {
         ];
         b.node_key = a.node_key;
         let local = c.node_key;
-        let set =
-            PeerSet::default().next(&PeerUpdate::Full(vec![a, b, c, node(4, "d", "w.e")]), true);
+        let nodes = vec![a, b, c, node(4, "d", "w.e")];
+        let access = ordinary(&nodes);
+        let set = PeerSet::default().next(&PeerUpdate::Full(nodes), true, &access);
         let admitted: Vec<_> = set
             .admissions(Some(local))
-            .map(|(peer, ok)| (peer.node.id, ok))
+            .map(|(peer, access)| (peer.node.id, access != PeerAccess::Blocked))
             .collect();
         assert_eq!(admitted, [(1, false), (2, false), (3, false), (4, true)]);
     }

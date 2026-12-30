@@ -19,7 +19,7 @@ use ts_transport::{OverlayTransportId, PeerId};
 use ts_tunnel::{NodePublicKey, PeerConfig};
 
 use crate::{
-    DataPlane,
+    DataPlane, PeerAccess,
     overlay_router::{inbound, outbound},
     permit::permits,
 };
@@ -45,6 +45,7 @@ fn inside_tailnet(prefix: IpNet) -> bool {
 
 #[derive(PartialEq)]
 struct Node {
+    access: PeerAccess,
     key: NodePublicKey,
     until: Option<u64>,
 }
@@ -144,7 +145,21 @@ impl NetworkMap {
         expires: Option<Timestamp>,
         routes: impl IntoIterator<Item = IpNet>,
     ) {
+        self.add_peer_with_access(id, key, expires, routes, PeerAccess::Filtered);
+    }
+
+    /// Install a peer under its own admission policy. Even a blocked record
+    /// must reserve its addresses against a less specific route.
+    pub fn add_peer_with_access(
+        &mut self,
+        id: PeerId,
+        key: NodePublicKey,
+        expires: Option<Timestamp>,
+        routes: impl IntoIterator<Item = IpNet>,
+        access: PeerAccess,
+    ) {
         let node = Node {
+            access,
             key,
             until: deadline(expires),
         };
@@ -169,13 +184,20 @@ impl NetworkMap {
         let Some(node) = self.peers.get(&id) else {
             return false;
         };
-        permits(
-            id.0,
-            self.routes.owner(address).map(|owner| owner.0),
-            now,
-            self.local_until,
-            node.until,
-        )
+        node.access != PeerAccess::Blocked
+            && permits(
+                id.0,
+                self.routes.owner(address).map(|owner| owner.0),
+                now,
+                self.local_until,
+                node.until,
+            )
+    }
+
+    pub(super) fn admits(&self, id: PeerId, reply: bool, rule: impl FnOnce() -> bool) -> bool {
+        self.peers
+            .get(&id)
+            .is_some_and(|node| node.access.admits(reply, rule))
     }
 
     pub(super) fn release(&self, id: PeerId, packet: &PacketMut, now: u64) -> bool {
@@ -233,6 +255,27 @@ impl Clock {
 }
 
 impl DataPlane {
+    /// Check the installed key and both lifetimes for an auxiliary service.
+    /// This does not authorize an IP packet or establish address ownership.
+    pub fn has_live_peer(&self, id: PeerId, key: NodePublicKey) -> bool {
+        let now = self.clock.now();
+        self.wireguard.peer_key(ts_tunnel::PeerId(id.0)) == Some(key)
+            && self.map.local_until.is_none_or(|end| now < end)
+            && self.map.peers.get(&id).is_some_and(|node| {
+                node.key == key
+                    && node.access != PeerAccess::Blocked
+                    && node.until.is_none_or(|end| now < end)
+            })
+    }
+
+    /// Use authenticated control time as a lower bound on the policy clock.
+    /// An old sample cannot extend a lease or restore an expired peer.
+    pub fn observe_control_time(&mut self, time: Timestamp) {
+        if let Some(tick) = deadline(Some(time)) {
+            self.expire(tick.max(self.clock.now()));
+        }
+    }
+
     /// Publish all the changes under the same exclusive access that drives
     /// packet processing. Only the serialized control consumer calls this.
     pub fn install(&mut self, next: NetworkMap) {
@@ -241,7 +284,11 @@ impl DataPlane {
         // Release every old key first. This permits a key to move to a new
         // ID without inheriting an old session or its queue.
         for (&id, prev) in &self.map.peers {
-            if next.peers.get(&id).is_none_or(|node| node.key != prev.key) {
+            if next
+                .peers
+                .get(&id)
+                .is_none_or(|node| node.key != prev.key || node.access == PeerAccess::Blocked)
+            {
                 self.wireguard.remove_peer(ts_tunnel::PeerId(id.0));
             }
         }
@@ -256,6 +303,9 @@ impl DataPlane {
 
         self.expiries.clear();
         for (&id, node) in &next.peers {
+            if node.access == PeerAccess::Blocked {
+                continue;
+            }
             let tunnel = ts_tunnel::PeerId(id.0);
             let until = node.until.into_iter().chain(next.local_until).min();
             if let Some(end) = until {
@@ -342,6 +392,34 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_blocked_record_still_shadows_a_covering_subnet() {
+        let mut map = NetworkMap::new(
+            prefixes(["100.64.0.2/32"]),
+            5.into(),
+            None,
+            Arc::new(ts_packetfilter::DropAllFilter),
+        );
+        let (router, blocked) = (PeerId(1), PeerId(2));
+        map.add_peer(
+            router,
+            NodePublicKey::random(),
+            None,
+            prefixes(["192.0.2.0/24"]),
+        );
+        map.add_peer_with_access(
+            blocked,
+            NodePublicKey::random(),
+            None,
+            prefixes(["192.0.2.4/32"]),
+            PeerAccess::Blocked,
+        );
+        let host = "192.0.2.4".parse().unwrap();
+        assert!(!map.permits(router, host, 0));
+        assert!(!map.permits(blocked, host, 0));
+        assert!(map.permits(router, "192.0.2.5".parse().unwrap(), 0));
     }
 
     #[test]

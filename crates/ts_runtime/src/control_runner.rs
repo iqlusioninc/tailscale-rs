@@ -11,7 +11,7 @@ use kameo::{
 use tokio::{io::AsyncRead, sync::oneshot, time::timeout};
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
-    ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, StateUpdate,
+    ControlDialer, DialPlan, Endpoint, Error as ControlError, Node,
     client::{HttpConn, handle_ping},
 };
 
@@ -46,7 +46,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(crate) struct MapUpdate {
     pub(crate) session: Arc<()>,
-    pub(crate) state: Result<Arc<StateUpdate>, map_stream::MapFailure>,
+    pub(crate) state: Result<Arc<map_stream::Frame>, map_stream::MapFailure>,
 }
 
 pub(crate) fn map_updates(
@@ -813,7 +813,10 @@ impl Message<MapEvent> for ControlRunner {
         // or policy. Wait for the same withdrawal as a control refusal.
         let msg = match &update.state {
             Ok(msg) => msg,
-            Err(map_stream::MapFailure::MachineDenied) => {
+            Err(
+                map_stream::MapFailure::MachineDenied
+                | map_stream::MapFailure::UnsupportedTailnetLock,
+            ) => {
                 self.failed(Failure::Rejected, ctx).await;
                 return;
             }
@@ -841,17 +844,17 @@ impl Message<MapEvent> for ControlRunner {
 
         // A diagnostic echo also waits for HTTP. Permit one at a time
         // without holding up any later map frames.
-        if msg.ping.is_some() && active.ping.as_ref().is_none_or(|ping| ping.is_finished()) {
+        if msg.update.ping.is_some() && active.ping.as_ref().is_none_or(|ping| ping.is_finished()) {
             let msg = msg.clone();
             let url = self.params.config.server_url.clone();
             let conn = active.conn.clone();
             active.ping = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-                let ping = handle_ping(&msg, &url, &conn);
+                let ping = handle_ping(&msg.update, &url, &conn);
                 let _ = tokio::time::timeout(REQUEST_TIMEOUT, ping).await;
             })));
         }
 
-        if let Some(dial_plan) = &msg.dial_plan {
+        if let Some(dial_plan) = &msg.update.dial_plan {
             let update = UpdateDialPlan {
                 dial_plan: dial_plan.clone(),
             };
@@ -867,7 +870,7 @@ impl Message<MapEvent> for ControlRunner {
             }
         }
 
-        if let Some(derp_map) = &msg.derp {
+        if let Some(derp_map) = &msg.update.derp {
             let mut txn = self.params.env.kv_store().begin_transaction(KV_OWNER);
             txn.DerpMap.clear();
             for (id, region) in derp_map {

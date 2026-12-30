@@ -136,3 +136,41 @@ fn continuity_matches_shikaku() {
         "late withdrawal"
     );
 }
+
+fn check_restriction([jailed, api_only, reply, allow]: [bool; 4]) -> bool {
+    let access = permit::PeerAccess::from_control(jailed, api_only);
+    let mut consulted = false;
+    let admitted = access.admits(reply, || {
+        consulted = true;
+        allow
+    });
+    assert_eq!(admitted, !api_only && (reply || (!jailed && allow)));
+    assert_eq!(consulted, !api_only && !jailed && !reply);
+    assert_eq!(access == permit::PeerAccess::Blocked, api_only);
+    admitted
+}
+
+#[test]
+fn restrictions_bound_rules_and_replies() {
+    for bits in 0u8..16 {
+        check_restriction(std::array::from_fn(|i| bits & (1 << i) != 0));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn restricted_peers_cannot_borrow_a_rule() {
+    let flags = kani::any();
+    let [jailed, api_only, reply, allow] = flags;
+    let admitted = check_restriction(flags);
+    kani::cover!(
+        jailed && !api_only && !reply && allow && !admitted,
+        "rule cannot override jail"
+    );
+    kani::cover!(jailed && reply && admitted, "a jailed peer can answer");
+    kani::cover!(
+        api_only && reply && allow && !admitted,
+        "no service for an API-only peer"
+    );
+    kani::cover!(!reply && allow && admitted, "an ordinary peer can initiate");
+}

@@ -2,6 +2,16 @@
 
 Record breaking or significant changes here. All dates are UTC.
 
+## Unreleased
+
+Changes to `iq-ts-dataplane` and `iq-ts-runtime` for `0.1.1+0.8.1`.
+
+- Limit jailed peers to replies to local requests, even when a packet rule would allow more. Reserve the routes of unsigned peer-API-only nodes without installing tunnels.
+- Withdraw the map and refuse to continue if control reports that Tailnet Lock is enabled. The SDK cannot verify its signatures.
+- Use authenticated `ControlTime` samples, including those on keepalives, to advance the clock used for key expiry.
+- Match discovery messages to live node and discovery keys. Ignore malformed messages and recheck expiry before each probe round.
+- If Linux denies access to the route monitor, log a warning and omit local interface hints. STUN and DERP remain available.
+
 ## 0.1.0+0.8.1 - 2026-12-29
 
 First iqlusion release of `iq-ts-tunnel`, `iq-ts-dataplane`, `iq-ts-runtime`,

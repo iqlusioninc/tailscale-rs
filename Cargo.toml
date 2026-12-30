@@ -40,7 +40,7 @@ zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 # Each fork has its own compatibility series. The upstream version is
 # build metadata on the package, never part of a dependency requirement.
 ts_runtime = { package = "iq-ts-runtime", path = "crates/ts_runtime", version = "0.1.0" }
-ts_dataplane = { package = "iq-ts-dataplane", path = "crates/net/ts_dataplane", version = "0.1.0" }
+ts_dataplane = { package = "iq-ts-dataplane", path = "crates/net/ts_dataplane", version = "0.1.1" }
 ts_tunnel = { package = "iq-ts-tunnel", path = "crates/net/protocol/ts_tunnel", version = "0.1.0" }
 
 # Shared components come from the upstream release.

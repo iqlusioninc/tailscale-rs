@@ -143,17 +143,28 @@ impl Actor for NetmonActor {
     async fn on_start((env, mon): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let id = Id::new(mon.ty());
 
-        slf.attach_stream(
-            {
+        match mon.with_default_route_events() {
+            Ok(events) => {
                 use tokio_stream::StreamExt;
-
-                mon.with_default_route_events()?
-                    .chunks_timeout(256, Duration::from_millis(100))
-                    .boxed()
-            },
-            (),
-            (),
-        );
+                slf.attach_stream(
+                    events
+                        .chunks_timeout(256, Duration::from_millis(100))
+                        .boxed(),
+                    (),
+                    (),
+                );
+            }
+            Err(error)
+                if id.ty == ts_netmon::MonType::RTNETLINK
+                    && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                // Some Linux sandboxes forbid route notifications. This
+                // monitor supplies local endpoint hints, never packet policy.
+                // Keep the actor alive without publishing guesses or polling.
+                tracing::warn!(%error, "route monitoring denied, omitting local interface hints");
+            }
+            Err(error) => return Err(error),
+        }
 
         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
             .await
@@ -354,6 +365,39 @@ impl NetmonActor {
             (ipnet::IpNet::new_assert(addr.addr(), 0), addr.prefix_len())
         } else {
             (*addr, addr.prefix_len())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kameo::actor::Spawn;
+    use ts_netmon::{BoxStream, MonType};
+
+    struct Unavailable(MonType, io::ErrorKind);
+
+    impl Netmon for Unavailable {
+        fn ty(&self) -> MonType {
+            self.0.clone()
+        }
+
+        fn event_stream(&self) -> io::Result<BoxStream<io::Result<Event>>> {
+            Err(self.1.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_denied_rtnetlink_is_optional() {
+        for (ty, error, allowed) in [
+            (MonType::RTNETLINK, io::ErrorKind::PermissionDenied, true),
+            (MonType::RTNETLINK, io::ErrorKind::Other, false),
+            (MonType::PF_ROUTE, io::ErrorKind::PermissionDenied, false),
+        ] {
+            let env = Env::new(ts_keys::NodeState::generate());
+            let actor = NetmonActor::spawn((env, Arc::new(Unavailable(ty, error))));
+            let started = actor.wait_for_startup_with_result(|res| res.is_ok()).await;
+            assert_eq!(started, allowed);
         }
     }
 }

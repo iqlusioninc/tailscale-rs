@@ -30,6 +30,7 @@ pub mod underlay_router;
 
 pub use network_map::NetworkMap;
 pub use packet_ident::{PacketIdent, PacketType};
+pub use permit::PeerAccess;
 
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);
@@ -343,7 +344,7 @@ impl DataPlane {
 
                     // TODO(npry): wire in nodecaps
                     let caps = [];
-                    let verdict = reply || map.filter.can_access(&info, caps);
+                    let verdict = map.admits(peer, reply, || map.filter.can_access(&info, caps));
                     if verdict && !reply && info.ip_proto == IpProto::UDP {
                         flows.serves(peer, info.port);
                     }

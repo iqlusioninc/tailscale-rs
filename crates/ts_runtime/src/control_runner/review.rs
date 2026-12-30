@@ -33,6 +33,9 @@ fn packet(src: u8, port: u16) -> PacketMut {
 }
 
 enum Change {
+    PeerRestriction(&'static str, bool, bool),
+    ControlTime(bool, bool),
+    RequireLock,
     SelfApproval(Option<bool>, bool),
     None,
     Reconnect(super::Failure),
@@ -84,6 +87,48 @@ async fn deliver(default_route: bool, allowed_src: u8, relay: bool, change: Chan
     let mut reconnect = None;
     let mut established = None;
     match change {
+        Change::PeerRestriction(field, established, restore) => {
+            let mut restricted = peer.clone();
+            restricted[field] = json!(true);
+            if established {
+                updates.push(json!({"PeersChanged":[restricted]}));
+                delay_replacement = true;
+            } else {
+                updates.push(json!({"Peers":[restricted]}));
+                updates.push(json!({"PeersChangedPatch":[online]}));
+                if restore {
+                    updates.push(json!({"PeersChanged":[peer]}));
+                }
+            }
+        }
+        Change::ControlTime(local, keepalive) => {
+            let end = jiff::Timestamp::now()
+                .checked_add(std::time::Duration::from_secs(600))
+                .unwrap()
+                .to_string();
+            if local {
+                updates[0]["Node"]["KeyExpiry"] = json!(end);
+            } else {
+                updates[0]["Peers"][0]["KeyExpiry"] = json!(end);
+            }
+            if keepalive {
+                updates.push(json!({"KeepAlive":true,"ControlTime":end}));
+                delay_replacement = true;
+            } else {
+                updates[0]["ControlTime"] = json!(end);
+                // An older clock sample and a fresh copy of the same node
+                // cannot restore the expired grant.
+                let mut older = updates[0].clone();
+                older["ControlTime"] = json!(jiff::Timestamp::now().to_string());
+                updates.push(older);
+            }
+        }
+        Change::RequireLock => {
+            updates.push(
+                json!({"TKAInfo":{"Head":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}),
+            );
+            delay_replacement = true;
+        }
         Change::Session {
             named,
             fresh,
@@ -530,5 +575,52 @@ async fn self_replacement_requires_machine_approval() {
     assert!(
         failures.is_empty(),
         "delivered after loss of machine approval (relay, established, authorization) {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn peer_restrictions_override_a_matching_rule() {
+    let mut admitted = Vec::new();
+    for relay in [false, true] {
+        for field in ["IsJailed", "UnsignedPeerAPIOnly"] {
+            for established in [false, true] {
+                let change = Change::PeerRestriction(field, established, false);
+                if !deliver(false, 1, relay, change).await.is_empty() {
+                    admitted.push((field, relay, established));
+                }
+            }
+            let restored = Change::PeerRestriction(field, false, true);
+            assert_eq!(deliver(false, 1, relay, restored).await, [1]);
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "delivered (restriction, relay, established) {admitted:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_local_clock_cannot_extend_a_known_deadline() {
+    let mut admitted = Vec::new();
+    for local in [false, true] {
+        for keepalive in [false, true] {
+            let change = Change::ControlTime(local, keepalive);
+            if !deliver(false, 1, false, change).await.is_empty() {
+                admitted.push((local, keepalive));
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "delivered (local deadline, keepalive) {admitted:?}"
+    );
+}
+
+#[tokio::test]
+async fn enabling_tailnet_lock_withdraws_unsigned_access() {
+    assert!(
+        deliver(false, 1, false, Change::RequireLock)
+            .await
+            .is_empty()
     );
 }

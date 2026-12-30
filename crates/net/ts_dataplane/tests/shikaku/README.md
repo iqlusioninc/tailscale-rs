@@ -17,6 +17,17 @@ two 32-bit peer numbers, and three 64-bit times. The unwind bound of 20
 covers all 19 instructions and loop termination. Six covers exercise
 admission, missing and changed ownership, and each expiry boundary.
 
+## Peer restrictions
+
+The same harness checks all 16 combinations of jail, API-only access, a
+reply lease and a matching rule. `restricted_peers_cannot_borrow_a_rule`
+checks the production decision against an independent Boolean expression
+in Rust. It also checks that restricted peers cannot invoke the filter.
+Four covers exercise denial by each restriction, a permitted reply and
+ordinary rule admission. This check uses Kani directly. It assumes the
+decoder, ownership check and reply lookup supplied the correct facts.
+The runtime tests exercise the complete map and packet path.
+
 ## Two updates while a batch waits
 
 The [second rule](continuity.shk) compares the grant at enqueue, at one
@@ -28,7 +39,7 @@ The [production generation](../../src/generation.rs) keeps an allocation
 alive while a batch is pending. It replaces that allocation on a change of
 outbound grants. The harness runs this exact code with three arbitrary
 64-bit labels per snapshot. Equal labels represent equal local deadlines,
-peer sets (including keys and deadlines), or route sets respectively.
+peer sets (including keys, restrictions and deadlines), or route sets respectively.
 The labels model equality only. Production compares the complete inputs.
 The fixture is 50 bytes and 23 instructions. An unwind bound of 24 covers
 the last instruction and loop termination.

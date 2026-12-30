@@ -28,7 +28,10 @@ async fn startup_and_shutdown_do_not_depend_on_control() {
         let dev = Device::new(&config, None).await.unwrap();
         // Outlast several connection attempts.
         tokio::time::sleep(Duration::from_millis(2500)).await;
-        dev.shutdown(Some(Duration::from_secs(5))).await;
+        assert_eq!(
+            dev.shutdown(Some(Duration::from_secs(5))).await,
+            tailscale::ShutdownStatus::Success
+        );
     })
     .await
     .unwrap();
